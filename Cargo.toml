@@ -1,0 +1,36 @@
+[package]
+name = "ytdlr"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+description = "Self-hosted media downloader and channel subscription service"
+license = "MIT"
+
+[dependencies]
+axum = { version = "0.7", features = ["macros"] }
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["io"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["fs", "trace", "cors", "set-header"] }
+hyper = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# No TLS feature: SQLite is a local file, so rustls/ring would be dead weight
+# and they are the main obstacle to cross-compiling the arm64 image.
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "chrono", "migrate", "macros"] }
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+toml = "0.8"
+figment = { version = "0.10", features = ["toml", "env"] }
+futures = "0.3"
+async-stream = "0.3"
+base64 = "0.22"
+subtle = "2"
+urlencoding = "2"
+mime_guess = "2"
+walkdir = "2"
+regex = "1"

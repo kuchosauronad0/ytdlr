@@ -1,0 +1,19 @@
+# Local development: builds the image from this checkout instead of pulling.
+#   docker compose -f docker-compose.dev.yml up -d --build
+services:
+  ytdlr:
+    build:
+      context: .
+      args:
+        YTDLP_VERSION: latest
+    image: ytdlr:dev
+    container_name: ytdlr-dev
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./downloads:/data/downloads
+      - ./data:/data/db
+    environment:
+      YTDLR_CONCURRENCY: "2"
+      YTDLR_LOG: "info,ytdlr=debug"

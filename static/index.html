@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ytdlr</title>
+<link rel="stylesheet" href="/style.css">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%23e05a47'/><path d='M16 7v12m0 0-5-5m5 5 5-5M9 24h14' stroke='%23fff' stroke-width='2.6' fill='none' stroke-linecap='round' stroke-linejoin='round'/></svg>">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <svg viewBox="0 0 32 32" class="logo" aria-hidden="true">
+      <rect width="32" height="32" rx="7" fill="currentColor"/>
+      <path d="M16 7v12m0 0-5-5m5 5 5-5M9 24h14" stroke="#fff" stroke-width="2.6"
+            fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>
+    <span>ytdlr</span>
+  </div>
+  <nav class="tabs" role="tablist">
+    <button class="tab is-active" data-view="get"  role="tab">Download</button>
+    <button class="tab" data-view="queue" role="tab">Queue <span class="pill" id="queue-count">0</span></button>
+    <button class="tab" data-view="subs"  role="tab">Subscriptions</button>
+    <button class="tab" data-view="lib"   role="tab">Library</button>
+  </nav>
+  <div class="status" id="conn" title="Live connection status">
+    <span class="dot"></span><span class="status-text">connecting</span>
+  </div>
+</header>
+
+<main>
+  <!-- ─────────────── Download ─────────────── -->
+  <section class="view is-active" id="view-get">
+    <form class="card form" id="dl-form" autocomplete="off">
+      <h2>Add a download</h2>
+      <p class="hint">
+        Paste a link to a video, a playlist, or a channel. Anything yt-dlp supports works,
+        not just YouTube.
+      </p>
+
+      <div class="row">
+        <input type="url" id="dl-url" name="url" placeholder="https://…" required
+               spellcheck="false" aria-label="Media URL">
+        <button type="button" class="btn ghost" id="dl-probe" title="Look up title and duration">Preview</button>
+      </div>
+
+      <div id="probe-result" class="probe" hidden></div>
+
+      <fieldset class="seg" aria-label="Download type">
+        <label class="seg-opt">
+          <input type="radio" name="kind" value="video" checked>
+          <span>Video + audio</span>
+        </label>
+        <label class="seg-opt">
+          <input type="radio" name="kind" value="audio">
+          <span>Audio only</span>
+        </label>
+      </fieldset>
+
+      <div class="grid2">
+        <label class="field" id="field-quality">
+          <span>Max quality</span>
+          <select id="dl-quality">
+            <option value="best" selected>Best available</option>
+            <option value="2160">2160p (4K)</option>
+            <option value="1440">1440p</option>
+            <option value="1080">1080p</option>
+            <option value="720">720p</option>
+            <option value="480">480p</option>
+            <option value="360">360p</option>
+          </select>
+        </label>
+
+        <label class="field" id="field-audiofmt" hidden>
+          <span>Audio format</span>
+          <select id="dl-audiofmt">
+            <option value="mp3" selected>mp3</option>
+            <option value="m4a">m4a</option>
+            <option value="opus">opus</option>
+            <option value="flac">flac</option>
+            <option value="wav">wav</option>
+            <option value="vorbis">vorbis (ogg)</option>
+          </select>
+        </label>
+      </div>
+
+      <label class="check">
+        <input type="checkbox" id="dl-playlist">
+        <span>This is a playlist or channel &mdash; queue every item separately</span>
+      </label>
+
+      <label class="field narrow" id="field-plimit" hidden>
+        <span>Limit to most recent (0 = all)</span>
+        <input type="number" id="dl-plimit" value="25" min="0" max="5000">
+      </label>
+
+      <div class="actions">
+        <button type="submit" class="btn primary" id="dl-submit">Download</button>
+        <span class="form-msg" id="dl-msg" role="status"></span>
+      </div>
+    </form>
+
+    <div class="card stats" id="stats-card">
+      <h2>Status</h2>
+      <dl class="statgrid">
+        <div><dt>Queued</dt><dd id="s-queued">–</dd></div>
+        <div><dt>Running</dt><dd id="s-running">–</dd></div>
+        <div><dt>Completed</dt><dd id="s-done">–</dd></div>
+        <div><dt>Failed</dt><dd id="s-error">–</dd></div>
+        <div><dt>Subscriptions</dt><dd id="s-subs">–</dd></div>
+        <div><dt>yt-dlp</dt><dd id="s-ver" class="mono small">–</dd></div>
+      </dl>
+      <button class="btn ghost small" id="btn-update">Update yt-dlp</button>
+      <span class="form-msg" id="update-msg"></span>
+    </div>
+  </section>
+
+  <!-- ─────────────── Queue ─────────────── -->
+  <section class="view" id="view-queue">
+    <div class="card">
+      <div class="card-head">
+        <h2>Downloads</h2>
+        <div class="card-tools">
+          <select id="q-filter" aria-label="Filter by status">
+            <option value="">All</option>
+            <option value="queued">Queued</option>
+            <option value="running">Running</option>
+            <option value="done">Completed</option>
+            <option value="error">Failed</option>
+            <option value="cancelled">Cancelled</option>
+          </select>
+          <button class="btn ghost small" id="btn-clear">Clear finished</button>
+        </div>
+      </div>
+      <div id="dl-list" class="list"></div>
+    </div>
+  </section>
+
+  <!-- ─────────────── Subscriptions ─────────────── -->
+  <section class="view" id="view-subs">
+    <form class="card form" id="sub-form" autocomplete="off">
+      <h2>Subscribe to a channel</h2>
+      <p class="hint">
+        New uploads are checked on a schedule and queued automatically.
+      </p>
+      <input type="url" id="sub-url" placeholder="https://www.youtube.com/@channel" required
+             spellcheck="false" aria-label="Channel or playlist URL">
+      <div class="grid2">
+        <label class="field">
+          <span>Name <em>(optional)</em></span>
+          <input type="text" id="sub-name" placeholder="Read from the channel">
+        </label>
+        <label class="field">
+          <span>Save to folder <em>(optional)</em></span>
+          <input type="text" id="sub-folder" placeholder="Derived from the name">
+        </label>
+      </div>
+      <div class="grid2">
+        <label class="field">
+          <span>Download as</span>
+          <select id="sub-kind">
+            <option value="video" selected>Video + audio</option>
+            <option value="audio">Audio only</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Check every</span>
+          <select id="sub-interval">
+            <option value="15">15 minutes</option>
+            <option value="60" selected>Hour</option>
+            <option value="360">6 hours</option>
+            <option value="720">12 hours</option>
+            <option value="1440">Day</option>
+          </select>
+        </label>
+      </div>
+      <div class="grid2">
+        <label class="field">
+          <span>Items to check per poll</span>
+          <input type="number" id="sub-limit" value="10" min="0" max="5000">
+        </label>
+        <label class="field">
+          <span>Quality</span>
+          <select id="sub-quality">
+            <option value="best" selected>Best available</option>
+            <option value="1080">1080p</option>
+            <option value="720">720p</option>
+            <option value="480">480p</option>
+          </select>
+        </label>
+      </div>
+      <label class="check">
+        <input type="checkbox" id="sub-backfill">
+        <span>Download the existing back catalogue too
+              <em>(off: start from the next upload)</em></span>
+      </label>
+      <div class="actions">
+        <button type="submit" class="btn primary">Subscribe</button>
+        <span class="form-msg" id="sub-msg" role="status"></span>
+      </div>
+    </form>
+
+    <div class="card">
+      <h2>Active subscriptions</h2>
+      <div id="sub-list" class="list"></div>
+    </div>
+  </section>
+
+  <!-- ─────────────── Library ─────────────── -->
+  <section class="view" id="view-lib">
+    <div class="card">
+      <div class="card-head">
+        <h2>Library</h2>
+        <div class="card-tools">
+          <input type="search" id="lib-search" placeholder="Filter by name" aria-label="Filter library">
+          <select id="lib-kind" aria-label="Filter by type">
+            <option value="">All</option>
+            <option value="video">Video</option>
+            <option value="audio">Audio</option>
+          </select>
+          <button class="btn ghost small" id="lib-refresh">Refresh</button>
+        </div>
+      </div>
+      <div id="lib-list" class="list"></div>
+    </div>
+  </section>
+</main>
+
+<div class="player-backdrop" id="player" hidden>
+  <div class="player-box">
+    <div class="player-head">
+      <span id="player-title"></span>
+      <button class="btn ghost small" id="player-close" aria-label="Close player">Close</button>
+    </div>
+    <div id="player-slot"></div>
+  </div>
+</div>
+
+<script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,86 @@
+# ytdlr — Unraid / prebuilt-image deployment.
+#
+# This file pulls a ready-made image from GitHub Container Registry; nothing
+# is compiled on the server. Drop it in via Unraid's Docker → Compose plugin,
+# or run `docker compose up -d` from a shell.
+#
+# BEFORE FIRST START
+#   1. Replace OWNER below with your GitHub username (lowercase).
+#   2. If your repo is private, authenticate once on the server:
+#        docker login ghcr.io -u <you> -p <a PAT with read:packages>
+#   3. Create the folders and give them to nobody:users (99:100):
+#        mkdir -p /mnt/user/appdata/ytdlr /mnt/user/media/ytdlr
+#        chown -R 99:100 /mnt/user/appdata/ytdlr /mnt/user/media/ytdlr
+#
+# UPDATING
+#   docker compose pull && docker compose up -d
+#   The image is rebuilt weekly by CI against the newest yt-dlp, so pulling
+#   is how you pick up site fixes. The in-app "Update yt-dlp" button cannot
+#   write to the image and will tell you so.
+
+services:
+  ytdlr:
+    image: ghcr.io/OWNER/ytdlr:latest
+    container_name: ytdlr
+    restart: unless-stopped
+
+    # Unraid's share owner. Everything ytdlr writes lands under the two
+    # mounts below, so this is all that is needed to get sane file ownership
+    # — the image bakes in no uid of its own.
+    user: "99:100"
+
+    ports:
+      - "8080:8080"
+
+    volumes:
+      # Finished media: video/ and audio/ subfolders are created here.
+      - /mnt/user/media/ytdlr:/data/downloads
+      # SQLite database, yt-dlp cache. Small, but keep it on the array or a
+      # cache pool rather than in a throwaway volume.
+      - /mnt/user/appdata/ytdlr:/data/db
+      # Optional: cookies exported from a browser, for age- or region-gated
+      # media. Create the file first, then uncomment this and YTDLR_COOKIES_FILE.
+      # - /mnt/user/appdata/ytdlr/cookies.txt:/config/cookies.txt:ro
+
+    environment:
+      TZ: America/Cambridge_Bay
+
+      # Simultaneous downloads. Each one may spawn ffmpeg, so 2–4 suits most
+      # boxes; raise it only if the array and the network can keep up.
+      YTDLR_CONCURRENCY: "2"
+
+      # Defaults for new jobs; both are overridable per download in the UI.
+      YTDLR_DEFAULT_QUALITY: "1080"
+      YTDLR_DEFAULT_AUDIO_FORMAT: "mp3"
+
+      YTDLR_EMBED_METADATA: "true"
+      YTDLR_WRITE_SUBTITLES: "false"
+
+      # How often the subscription scheduler wakes. Each subscription also
+      # has its own interval, so this is just the floor.
+      YTDLR_SCHEDULER_TICK_SECS: "60"
+
+      # STRONGLY RECOMMENDED if this is reachable beyond your LAN. Without
+      # it, anyone who can open the port can queue downloads and browse
+      # files; the container logs a warning at boot saying exactly that.
+      # YTDLR_API_KEY: "change-me"
+
+      # YTDLR_COOKIES_FILE: "/config/cookies.txt"
+      # YTDLR_RATE_LIMIT: "8M"
+      YTDLR_LOG: "info"
+
+    # Makes the WebUI button and icon work in Unraid's Docker tab.
+    labels:
+      net.unraid.docker.managed: "composeman"
+      net.unraid.docker.webui: "http://[IP]:[PORT:8080]/"
+      net.unraid.docker.icon: "https://raw.githubusercontent.com/OWNER/ytdlr/main/static/icon.png"
+
+    security_opt:
+      - no-new-privileges:true
+
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3

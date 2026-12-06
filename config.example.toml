@@ -1,0 +1,49 @@
+# Every setting here can also be given as an environment variable with a
+# YTDLR_ prefix (YTDLR_CONCURRENCY=4). Environment variables win.
+# Copy to config.toml, or skip the file entirely and use the environment.
+
+bind = "0.0.0.0:8080"
+
+download_dir = "/data/downloads"
+video_subdir = "video"
+audio_subdir = "audio"
+data_dir     = "/data/db"
+
+ytdlp_path  = "/usr/local/bin/yt-dlp"
+ffmpeg_path = "/usr/bin/ffmpeg"
+
+# Simultaneous downloads.
+concurrency = 2
+
+# "best", "worst", a height like "1080", or a raw yt-dlp format selector.
+default_quality = "best"
+
+# mp3, m4a, opus, flac, wav, vorbis
+default_audio_format = "mp3"
+
+embed_metadata  = true
+write_subtitles = false
+subtitle_langs  = "en.*"
+
+# yt-dlp output template, relative to the video/audio directory.
+output_template = "%(title).200B [%(id)s].%(ext)s"
+
+# Netscape-format cookie jar for age- or region-gated media.
+# cookies_file = "/config/cookies.txt"
+
+# Throughput cap handed to yt-dlp, e.g. "2M". Omit for unlimited.
+# rate_limit = "2M"
+
+# Shared secret. When set, requests need it as a Bearer token, an X-Api-Key
+# header, or the password in HTTP basic auth. Leave unset to run open.
+# api_key = "change-me"
+
+# How often the subscription scheduler wakes up. Each subscription has its
+# own interval on top of this.
+scheduler_tick_secs = 60
+
+# Run `yt-dlp -U` at startup.
+auto_update_ytdlp = false
+
+# Raw arguments appended to every yt-dlp call. Use sparingly.
+extra_args = []
