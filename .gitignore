@@ -1,0 +1,6 @@
+/target
+/downloads
+/data
+config.toml
+cookies.txt
+.env
