@@ -34,3 +34,8 @@ urlencoding = "2"
 mime_guess = "2"
 walkdir = "2"
 regex = "1"
+
+[dev-dependencies]
+# figment::Jail (isolated env/cwd for config tests) lives behind this feature.
+# Kept out of the normal dependency so it never reaches the release binary.
+figment = { version = "0.10", features = ["toml", "env", "test"] }
