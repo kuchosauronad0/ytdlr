@@ -129,8 +129,8 @@ pub async fn poll_subscription(state: &AppState, sub: &Subscription) -> anyhow::
 
         sqlx::query(
             "INSERT INTO downloads (id, url, kind, status, title, thumbnail, duration, \
-             quality, audio_format, subscription_id, video_id, created_at) \
-             VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+             quality, audio_format, subscription_id, video_id, created_at, user_id) \
+             VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         )
         .bind(Uuid::new_v4().to_string())
         .bind(&url)
@@ -143,6 +143,9 @@ pub async fn poll_subscription(state: &AppState, sub: &Subscription) -> anyhow::
         .bind(&sub.id)
         .bind(&vid)
         .bind(&now)
+        // Items inherit the subscription's owner, so an automatic download is
+        // visible to the person who asked for the channel and nobody else.
+        .bind(&sub.user_id)
         .execute(&state.pool)
         .await?;
         added += 1;
@@ -187,6 +190,7 @@ mod tests {
             last_polled: last.map(|s| s.to_string()),
             last_error: None,
             created_at: "2026-01-01T00:00:00Z".into(),
+            user_id: Some("u1".into()),
         }
     }
 

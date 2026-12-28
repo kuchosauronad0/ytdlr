@@ -33,9 +33,16 @@ subtle = "2"
 urlencoding = "2"
 mime_guess = "2"
 walkdir = "2"
+# Only for getuid/getgid, to name the real uid in permission errors.
+libc = "0.2"
 regex = "1"
+openidconnect = { version = "4.0.1", default-features = false, features = ["reqwest", "accept-rfc3339-timestamps"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+sha2 = "0.10.9"
+rand = "0.9.5"
 
 [dev-dependencies]
 # figment::Jail (isolated env/cwd for config tests) lives behind this feature.
 # Kept out of the normal dependency so it never reaches the release binary.
 figment = { version = "0.10", features = ["toml", "env", "test"] }
+jsonwebtoken = "9.3.1"

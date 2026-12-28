@@ -41,6 +41,8 @@ services:
       # Optional: cookies exported from a browser, for age- or region-gated
       # media. Create the file first, then uncomment this and YTDLR_COOKIES_FILE.
       # - /mnt/user/appdata/ytdlr/cookies.txt:/config/cookies.txt:ro
+      # Optional: your Kanidm CA, if it is not publicly trusted.
+      # - /mnt/user/appdata/ytdlr/kanidm-ca.pem:/config/kanidm-ca.pem:ro
 
     environment:
       TZ: America/Cambridge_Bay
@@ -60,10 +62,19 @@ services:
       # has its own interval, so this is just the floor.
       YTDLR_SCHEDULER_TICK_SECS: "60"
 
-      # STRONGLY RECOMMENDED if this is reachable beyond your LAN. Without
-      # it, anyone who can open the port can queue downloads and browse
-      # files; the container logs a warning at boot saying exactly that.
-      # YTDLR_API_KEY: "change-me"
+      # ── Authentication (required) ──────────────────────────────────
+      # ytdlr will not start without these; there is no anonymous mode.
+      # See the README for the kanidm commands that produce them.
+      YTDLR_OIDC_ISSUER: "https://idm.example.com/oauth2/openid/ytdlr"
+      YTDLR_OIDC_CLIENT_ID: "ytdlr"
+      YTDLR_OIDC_CLIENT_SECRET: "change-me"
+      # How people reach this box. The redirect URI is this + /auth/callback.
+      YTDLR_PUBLIC_URL: "https://ytdlr.example.com"
+      YTDLR_OIDC_ADMIN_GROUP: "ytdlr_admins"
+      # If Kanidm uses a private CA, mount it and point at it here.
+      # YTDLR_OIDC_CA_CERT: "/config/kanidm-ca.pem"
+      # Only for testing over plain http; cookies are Secure by default.
+      # YTDLR_COOKIE_SECURE: "false"
 
       # YTDLR_COOKIES_FILE: "/config/cookies.txt"
       # YTDLR_RATE_LIMIT: "8M"

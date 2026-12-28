@@ -6,27 +6,42 @@
 const $  = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 
-/** Remembered only for this tab; the server may not require it at all. */
-const auth = {
-  get key() { return sessionStorage.getItem('ytdlr_key') || ''; },
-  set key(v) { v ? sessionStorage.setItem('ytdlr_key', v) : sessionStorage.removeItem('ytdlr_key'); },
-};
+/**
+ * URL prefix when served under a sub-path (e.g. "/ytdlr" behind nginx).
+ * Injected by the server; empty at a domain root. Every request below is
+ * built from it, so the same bundle works either way.
+ */
+const BASE = (window.YTDLR_BASE || '').replace(/\/+$/, '');
+
+/** The signed-in user, or null until /api/me says otherwise. */
+let me = null;
+
+/** Shown when a request comes back 401, and at startup before sign-in. */
+function showGate(note) {
+  const gate = $('#gate');
+  gate.hidden = false;
+  $('#whoami').hidden = true;
+  const n = $('#gate-note');
+  if (note) { n.textContent = note; n.hidden = false; } else { n.hidden = true; }
+}
+
+function hideGate() {
+  $('#gate').hidden = true;
+}
 
 async function api(path, opts = {}) {
   const headers = Object.assign({}, opts.headers);
   if (opts.body) headers['Content-Type'] = 'application/json';
-  if (auth.key) headers['X-Api-Key'] = auth.key;
 
-  const res = await fetch(path, Object.assign({}, opts, { headers }));
+  // The session cookie travels automatically; nothing is kept in JS.
+  const res = await fetch(BASE + path, Object.assign({}, opts, { headers, credentials: 'same-origin' }));
 
   if (res.status === 401) {
-    const entered = prompt('This server requires an API key.');
-    if (entered) {
-      auth.key = entered;
-      return api(path, opts);
-    }
-    throw new Error('unauthorized');
+    me = null;
+    showGate();
+    throw new Error('not signed in');
   }
+
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
     try { const j = await res.json(); if (j.error) msg = j.error; } catch (_) {}
@@ -35,10 +50,12 @@ async function api(path, opts = {}) {
   return res.status === 204 ? null : res.json();
 }
 
-/** Media URLs are plain <video src>, so the key has to ride in the query. */
+/**
+ * Media is served from a plain path: the session cookie is sent with the
+ * request by the browser, so no credential ever appears in a URL.
+ */
 function mediaUrl(relPath) {
-  const base = '/media/' + relPath.split('/').map(encodeURIComponent).join('/');
-  return auth.key ? `${base}?api_key=${encodeURIComponent(auth.key)}` : base;
+  return BASE + '/media/' + relPath.split('/').map(encodeURIComponent).join('/');
 }
 
 function bytes(n) {
@@ -102,6 +119,8 @@ $$('.tab').forEach((tab) => {
     $$('.view').forEach((v) => v.classList.toggle('is-active', v.id === `view-${tab.dataset.view}`));
     if (tab.dataset.view === 'lib') loadLibrary();
     if (tab.dataset.view === 'subs') loadSubs();
+    if (tab.dataset.view === 'acct') loadTokens();
+    if (tab.dataset.view === 'admin') loadAdmin();
   });
 });
 
@@ -390,8 +409,9 @@ async function loadLibrary() {
         el('p', { class: 'item-title', text: f.name }),
         el('div', { class: 'item-sub' }, [
           el('span', { text: bytes(f.size) }),
+          f.owner ? el('span', { class: 'badge', text: f.owner }) : null,
           el('span', { class: 'sep', text: f.path }),
-        ]),
+        ].filter(Boolean)),
       ]),
       el('div', { class: 'item-actions' }, [
         el('button', { class: 'btn ghost small', text: 'Play',
@@ -403,7 +423,7 @@ async function loadLibrary() {
             if (!confirm(`Permanently delete ${f.name} from disk?`)) return;
             try {
               await api('/media/' + f.path.split('/').map(encodeURIComponent).join('/'),
-                        { method: 'DELETE' });
+                        { method: 'DELETE' });  // api() prefixes BASE
               loadLibrary();
             } catch (e) { alert(e.message); }
           },
@@ -492,8 +512,8 @@ function setConn(state, text) {
 
 /* SSE keeps the UI live; a slow interval is the fallback if it drops. */
 function connectEvents() {
-  const url = auth.key ? `/api/events?api_key=${encodeURIComponent(auth.key)}` : '/api/events';
-  const es = new EventSource(url);
+  // EventSource cannot set headers, but it does send cookies same-origin.
+  const es = new EventSource(BASE + '/api/events');
   let changeTimer = null;
 
   es.onopen = () => setConn('live', 'live');
@@ -518,6 +538,170 @@ function connectEvents() {
   };
 }
 
-refreshAll();
-connectEvents();
-setInterval(refreshAll, 20000);
+// ── Account: API tokens ─────────────────────────────────
+
+async function loadTokens() {
+  const list = $('#token-list');
+  try {
+    const tokens = await api('/api/tokens');
+    if (!tokens.length) {
+      list.replaceChildren(el('div', { class: 'list-empty', text: 'No tokens yet.' }));
+      return;
+    }
+    list.replaceChildren(...tokens.map((t) => el('div', { class: 'item' }, [
+      el('div', { class: 'thumb-ph', text: 'key' }),
+      el('div', { class: 'item-body' }, [
+        el('p', { class: 'item-title', text: t.name }),
+        el('div', { class: 'item-sub' }, [
+          el('span', { class: 'mono', text: `ytdlr_pat_${t.hint}…` }),
+          el('span', { class: 'sep', text: `created ${ago(t.created_at)}` }),
+          el('span', { text: t.last_used ? `last used ${ago(t.last_used)}` : 'never used' }),
+        ]),
+      ]),
+      el('div', { class: 'item-actions' }, [
+        el('button', {
+          class: 'btn ghost small danger', text: 'Revoke',
+          onclick: async () => {
+            if (!confirm(`Revoke "${t.name}"?\nAnything using it stops working immediately.`)) return;
+            try { await api(`/api/tokens/${t.id}`, { method: 'DELETE' }); loadTokens(); }
+            catch (e) { alert(e.message); }
+          },
+        }),
+      ]),
+    ])));
+  } catch (e) {
+    list.replaceChildren(el('div', { class: 'list-empty', text: e.message }));
+  }
+}
+
+$('#token-form').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  try {
+    const r = await api('/api/tokens', {
+      method: 'POST',
+      body: JSON.stringify({ name: $('#token-name').value.trim() || null }),
+    });
+    $('#token-secret').textContent = r.secret;
+    $('#token-reveal').hidden = false;
+    $('#token-name').value = '';
+    loadTokens();
+  } catch (e) { alert(e.message); }
+});
+
+$('#token-copy').addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText($('#token-secret').textContent);
+    $('#token-copy').textContent = 'Copied';
+    setTimeout(() => { $('#token-copy').textContent = 'Copy'; }, 1500);
+  } catch (_) {
+    // Clipboard access can be denied; the value is selectable either way.
+    alert('Could not copy. Select the token and copy it manually.');
+  }
+});
+
+// ── Admin ───────────────────────────────────────────────
+
+async function loadAdmin() {
+  const list = $('#admin-users');
+  try {
+    const data = await api('/api/admin/users');
+
+    list.replaceChildren(...data.users.map((u) => el('div', { class: 'item' }, [
+      el('div', { class: 'thumb-ph', text: u.is_admin ? 'admin' : 'user' }),
+      el('div', { class: 'item-body' }, [
+        el('p', { class: 'item-title', text: u.display_name || u.username }),
+        el('div', { class: 'item-sub' }, [
+          el('span', { text: u.username }),
+          u.email ? el('span', { text: u.email }) : null,
+          el('span', { text: `${u.downloads} downloads` }),
+          el('span', { text: `${u.subscriptions} subscriptions` }),
+          el('span', { class: 'sep', text: u.last_login ? `seen ${ago(u.last_login)}` : 'never signed in' }),
+        ].filter(Boolean)),
+      ]),
+      el('div', { class: 'item-actions' },
+        u.id === me.user_id ? [el('span', { class: 'item-sub', text: 'you' })] : [
+          el('button', {
+            class: 'btn ghost small danger', text: 'Remove',
+            onclick: async () => {
+              if (!confirm(`Remove ${u.username}?\n\nTheir downloads become unclaimed rather than being deleted, and no media is removed.`)) return;
+              try { await api(`/api/admin/users/${u.id}`, { method: 'DELETE' }); loadAdmin(); }
+              catch (e) { alert(e.message); }
+            },
+          }),
+        ]),
+    ])));
+
+    const total = data.unowned.downloads + data.unowned.subscriptions;
+    $('#unowned-card').hidden = total === 0;
+    if (total > 0) {
+      $('#unowned-summary').replaceChildren(
+        el('span', { text: `${data.unowned.downloads} downloads` }),
+        el('span', { text: `${data.unowned.subscriptions} subscriptions` }),
+      );
+      $('#claim-user').replaceChildren(...data.users.map((u) =>
+        el('option', { value: u.id, text: u.username })));
+    }
+  } catch (e) {
+    list.replaceChildren(el('div', { class: 'list-empty', text: e.message }));
+  }
+}
+
+$('#claim-form').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const uid = $('#claim-user').value;
+  if (!uid) return;
+  if (!confirm('Assign all unclaimed downloads and subscriptions to this account?')) return;
+  try {
+    const r = await api('/api/admin/claim-unowned', {
+      method: 'POST', body: JSON.stringify({ user_id: uid }),
+    });
+    alert(`Assigned ${r.downloads} downloads and ${r.subscriptions} subscriptions.`);
+    loadAdmin();
+    refreshAll();
+  } catch (e) { alert(e.message); }
+});
+
+// ── Sign out ────────────────────────────────────────────
+
+$('#btn-logout').addEventListener('click', async () => {
+  try { await api('/auth/logout', { method: 'POST' }); } catch (_) {}
+  location.reload();
+});
+
+// ── Startup ─────────────────────────────────────────────
+
+/** Surface a login failure carried back on the URL by the callback. */
+function noteFromUrl() {
+  const p = new URLSearchParams(location.search);
+  return p.get('error') || null;
+}
+
+async function start() {
+  try {
+    me = await api('/api/me');
+  } catch (_) {
+    // api() already raised the gate; explain why login is unavailable if so.
+    try {
+      const info = await fetch(BASE + '/auth/info', { credentials: 'same-origin' }).then((r) => r.json());
+      if (!info.configured) {
+        $('#gate-msg').textContent = 'This server has no identity provider configured.';
+        $('#gate-login').hidden = true;
+      }
+    } catch (_) {}
+    const note = noteFromUrl();
+    if (note) showGate(note);
+    return;
+  }
+
+  hideGate();
+  $('#whoami').hidden = false;
+  $('#whoami-name').textContent = me.display_name || me.username;
+  $('#whoami-admin').hidden = !me.is_admin;
+  $('.tab[data-view="admin"]').hidden = !me.is_admin;
+
+  refreshAll();
+  connectEvents();
+  setInterval(refreshAll, 20000);
+}
+
+start();

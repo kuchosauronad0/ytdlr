@@ -1,3 +1,4 @@
+use crate::auth::Identity;
 use crate::error::{AppError, AppResult};
 use crate::models::LibraryFile;
 use crate::state::{AppState, Event};
@@ -28,18 +29,119 @@ pub struct LibraryQuery {
     pub search: Option<String>,
 }
 
+/// List the media the caller may see.
+///
+/// With a shared media tree, privacy cannot come from the directory layout,
+/// so for a regular user the listing is driven by their own download rows and
+/// never by walking the disk. Admins get the disk walk, which also surfaces
+/// files with no owning row — anything pre-existing, or inherited from the
+/// single-user era.
 pub async fn library(
     State(state): State<AppState>,
+    id: Identity,
     Query(q): Query<LibraryQuery>,
 ) -> AppResult<impl IntoResponse> {
+    let limit = q.limit.unwrap_or(500).clamp(1, 5000);
+    let search = q.search.as_deref().map(str::to_lowercase);
+
+    if let Some(uid) = id.scope() {
+        return Ok(Json(
+            own_library(&state, uid, q.kind.as_deref(), search.as_deref(), limit).await?,
+        ));
+    }
+    Ok(Json(
+        full_library(&state, q.kind.clone(), search, limit).await?,
+    ))
+}
+
+/// A regular user's view: their finished downloads that are still on disk.
+async fn own_library(
+    state: &AppState,
+    user_id: &str,
+    kind: Option<&str>,
+    search: Option<&str>,
+    limit: usize,
+) -> AppResult<Vec<LibraryFile>> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT DISTINCT filepath, kind FROM downloads \
+         WHERE user_id = ?1 AND filepath IS NOT NULL AND status = 'done' \
+         ORDER BY finished_at DESC",
+    )
+    .bind(user_id)
+    .fetch_all(&state.pool)
+    .await?;
+
+    let root = state.cfg.download_dir.clone();
+    let kind = kind.map(str::to_owned);
+    let search = search.map(str::to_owned);
+
+    // Statting a few hundred files is blocking work.
+    let files = tokio::task::spawn_blocking(move || {
+        let mut out = Vec::new();
+        for (rel, row_kind) in rows {
+            if let Some(k) = &kind {
+                if &row_kind != k {
+                    continue;
+                }
+            }
+            let abs = root.join(&rel);
+            let name = abs
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| rel.clone());
+            if let Some(s) = &search {
+                if !name.to_lowercase().contains(s) {
+                    continue;
+                }
+            }
+            // A row can outlive its file, if it was deleted outside ytdlr.
+            let Ok(md) = std::fs::metadata(&abs) else {
+                continue;
+            };
+            out.push(LibraryFile {
+                path: rel,
+                name,
+                size: md.len(),
+                modified: md
+                    .modified()
+                    .ok()
+                    .map(|t| DateTime::<Utc>::from(t).to_rfc3339()),
+                kind: row_kind,
+                owner: None,
+            });
+            if out.len() >= limit {
+                break;
+            }
+        }
+        out
+    })
+    .await
+    .map_err(|e| AppError::Other(anyhow::anyhow!(e)))?;
+
+    Ok(files)
+}
+
+/// The admin view: everything on disk, annotated with an owner where one is known.
+async fn full_library(
+    state: &AppState,
+    kind_filter: Option<String>,
+    search: Option<String>,
+    limit: usize,
+) -> AppResult<Vec<LibraryFile>> {
+    // filepath -> username, for annotation.
+    let owners: std::collections::HashMap<String, String> = sqlx::query_as::<_, (String, String)>(
+        "SELECT d.filepath, u.username FROM downloads d \
+         JOIN users u ON u.id = d.user_id WHERE d.filepath IS NOT NULL",
+    )
+    .fetch_all(&state.pool)
+    .await?
+    .into_iter()
+    .collect();
+
     let root = state.cfg.download_dir.clone();
     let video_sub = state.cfg.video_subdir.clone();
     let audio_sub = state.cfg.audio_subdir.clone();
-    let limit = q.limit.unwrap_or(500).clamp(1, 5000);
-    let search = q.search.map(|s| s.to_lowercase());
-    let kind_filter = q.kind.clone();
 
-    // Walking the tree is blocking IO; keep it off the async runtime.
     let files = tokio::task::spawn_blocking(move || {
         let mut out: Vec<LibraryFile> = Vec::new();
 
@@ -86,15 +188,7 @@ pub async fn library(
                     }
                 }
 
-                let md = match entry.metadata() {
-                    Ok(m) => m,
-                    Err(_) => continue,
-                };
-                let modified = md
-                    .modified()
-                    .ok()
-                    .map(|t| DateTime::<Utc>::from(t).to_rfc3339());
-
+                let Ok(md) = entry.metadata() else { continue };
                 let rel = path
                     .strip_prefix(&root)
                     .unwrap_or(path)
@@ -102,16 +196,19 @@ pub async fn library(
                     .to_string();
 
                 out.push(LibraryFile {
+                    owner: owners.get(&rel).cloned(),
                     path: rel,
                     name,
                     size: md.len(),
-                    modified,
+                    modified: md
+                        .modified()
+                        .ok()
+                        .map(|t| DateTime::<Utc>::from(t).to_rfc3339()),
                     kind: kind.to_string(),
                 });
             }
         }
 
-        // Newest first, which is what anyone browsing a download library wants.
         out.sort_by(|a, b| b.modified.cmp(&a.modified));
         out.truncate(limit);
         out
@@ -119,13 +216,29 @@ pub async fn library(
     .await
     .map_err(|e| AppError::Other(anyhow::anyhow!(e)))?;
 
-    Ok(Json(files))
+    Ok(files)
+}
+
+/// May this caller read this file? Ownership is proven by having a download
+/// row that points at it; admins may read anything under the media root.
+async fn may_read(state: &AppState, id: &Identity, rel: &str) -> AppResult<bool> {
+    let Some(uid) = id.scope() else {
+        return Ok(true);
+    };
+    let n: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM downloads WHERE filepath = ?1 AND user_id = ?2")
+            .bind(rel)
+            .bind(uid)
+            .fetch_one(&state.pool)
+            .await?;
+    Ok(n > 0)
 }
 
 /// Stream a media file. Delegates to `ServeFile` so HTTP range requests work,
 /// which is what lets a browser seek in a large video.
 pub async fn serve(
     State(state): State<AppState>,
+    id: Identity,
     AxPath(path): AxPath<String>,
     req: Request<axum::body::Body>,
 ) -> Response {
@@ -133,6 +246,14 @@ pub async fn serve(
         Ok(p) => p,
         Err(e) => return e.into_response(),
     };
+
+    // NotFound rather than Forbidden: a user who cannot see a file should not
+    // learn that it exists.
+    match may_read(&state, &id, &path).await {
+        Ok(true) => {}
+        Ok(false) => return AppError::NotFound.into_response(),
+        Err(e) => return e.into_response(),
+    }
 
     if !abs.is_file() {
         return AppError::NotFound.into_response();
@@ -152,15 +273,40 @@ pub async fn serve(
 
 pub async fn delete_file(
     State(state): State<AppState>,
+    id: Identity,
     AxPath(path): AxPath<String>,
 ) -> AppResult<impl IntoResponse> {
     let abs = resolve_media_path(&state.cfg.download_dir, &path)?;
+
+    if !may_read(&state, &id, &path).await? {
+        return Err(AppError::NotFound);
+    }
     if !abs.is_file() {
         return Err(AppError::NotFound);
     }
+
+    // The tree is shared, so refuse rather than destroy something another
+    // person still has in their library.
+    if let Some(uid) = id.scope() {
+        let others: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM downloads WHERE filepath = ?1 \
+             AND (user_id IS NULL OR user_id <> ?2)",
+        )
+        .bind(&path)
+        .bind(uid)
+        .fetch_one(&state.pool)
+        .await?;
+
+        if others > 0 {
+            return Err(AppError::Conflict(
+                "another user also has this file in their library, so it was not deleted".into(),
+            ));
+        }
+    }
+
     tokio::fs::remove_file(&abs).await?;
 
-    // Keep the history row but drop the dangling file reference.
+    // Keep the history rows but drop the now-dangling file reference.
     sqlx::query("UPDATE downloads SET filepath = NULL WHERE filepath = ?1")
         .bind(&path)
         .execute(&state.pool)

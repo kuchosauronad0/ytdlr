@@ -1,0 +1,209 @@
+---
+# Deploy ytdlr to the example.com VPS and publish it under a sub-path.
+#
+#   ansible-playbook -i inventory.ini deploy-ytdlr.yml --ask-vault-pass
+#
+# Requires the community.docker collection on the control machine:
+#   ansible-galaxy collection install community.docker ansible.posix
+#
+# The playbook never edits the existing example.com server block. It
+# drops a location snippet into an include directory and then checks the
+# running config to confirm the include is actually in place.
+
+- name: Deploy ytdlr
+  hosts: ytdlr
+  become: true
+
+  handlers:
+    - name: Reload nginx
+      ansible.builtin.service:
+        name: "{{ nginx_service }}"
+        state: reloaded
+
+    - name: Restart ytdlr
+      community.docker.docker_compose_v2:
+        project_src: "{{ ytdlr_root }}"
+        state: restarted
+
+  tasks:
+    # ── Preflight ────────────────────────────────────────────────────────
+    - name: Refuse to run with placeholder values
+      ansible.builtin.assert:
+        that:
+          - "'OWNER' not in ytdlr_image"
+          - ytdlr_oidc_client_secret != 'CHANGE-ME'
+          - ytdlr_oidc_client_secret | length > 8
+          - ytdlr_public_url.startswith('https://')
+          - ytdlr_public_url.endswith(ytdlr_base_path)
+        fail_msg: >-
+          Set ytdlr_image to your published image, put the real Kanidm client
+          secret in a vaulted ytdlr_oidc_client_secret, and make sure
+          ytdlr_public_url is https and ends with ytdlr_base_path — the app
+          refuses to start if those disagree, because the OIDC redirect would
+          point somewhere nginx does not route.
+
+    - name: Require docker and the compose plugin
+      ansible.builtin.command: docker compose version
+      changed_when: false
+      register: compose_check
+      failed_when: compose_check.rc != 0
+
+    - name: Note whether SELinux is enforcing
+      ansible.builtin.set_fact:
+        selinux_enabled: "{{ ansible_selinux.status | default('disabled') == 'enabled' }}"
+
+    # ── Account and directories ──────────────────────────────────────────
+    - name: Create the service group
+      ansible.builtin.group:
+        name: "{{ ytdlr_user }}"
+        system: true
+
+    - name: Create the service account
+      ansible.builtin.user:
+        name: "{{ ytdlr_user }}"
+        group: "{{ ytdlr_user }}"
+        system: true
+        shell: /sbin/nologin
+        home: "{{ ytdlr_root }}"
+        create_home: false
+
+    # The container runs with these numerically, so read them back rather
+    # than assuming what the system assigned.
+    - name: Read the assigned uid and gid
+      ansible.builtin.getent:
+        database: passwd
+        key: "{{ ytdlr_user }}"
+
+    - name: Keep the uid and gid for the compose template
+      ansible.builtin.set_fact:
+        ytdlr_uid: "{{ getent_passwd[ytdlr_user][1] }}"
+        ytdlr_gid: "{{ getent_passwd[ytdlr_user][2] }}"
+
+    - name: Create the data directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: "{{ ytdlr_user }}"
+        group: "{{ ytdlr_user }}"
+        mode: "0750"
+      loop:
+        - "{{ ytdlr_root }}"
+        - "{{ ytdlr_root }}/db"
+        - "{{ ytdlr_media }}"
+
+    - name: Install the yt-dlp cookie jar
+      ansible.builtin.copy:
+        src: "{{ ytdlr_cookies_src }}"
+        dest: "{{ ytdlr_root }}/cookies.txt"
+        owner: "{{ ytdlr_user }}"
+        group: "{{ ytdlr_user }}"
+        # Not read-only: yt-dlp writes the jar back, which is what keeps a
+        # YouTube session alive rather than expiring within a day.
+        mode: "0600"
+      when: ytdlr_cookies_src | length > 0
+      notify: Restart ytdlr
+
+    # ── Configuration ────────────────────────────────────────────────────
+    - name: Write the environment file
+      ansible.builtin.template:
+        src: ytdlr.env.j2
+        dest: "{{ ytdlr_root }}/ytdlr.env"
+        owner: root
+        group: "{{ ytdlr_user }}"
+        mode: "0640"          # holds the client secret
+      register: env_file
+
+    - name: Write the compose file
+      ansible.builtin.template:
+        src: docker-compose.yml.j2
+        dest: "{{ ytdlr_root }}/docker-compose.yml"
+        owner: root
+        group: root
+        mode: "0644"
+      register: compose_file
+
+    # ── Image and container ──────────────────────────────────────────────
+    - name: Log in to the container registry
+      community.docker.docker_login:
+        registry_url: ghcr.io
+        username: "{{ ytdlr_registry_user }}"
+        password: "{{ ytdlr_registry_token }}"
+      when: ytdlr_registry_token | length > 0
+      no_log: true
+
+    - name: Pull the image and bring the service up
+      community.docker.docker_compose_v2:
+        project_src: "{{ ytdlr_root }}"
+        pull: always
+        state: present
+        recreate: >-
+          {{ 'always' if (env_file.changed or compose_file.changed) else 'auto' }}
+      register: compose_up
+
+    - name: Wait for the service to answer
+      ansible.builtin.uri:
+        url: "http://{{ ytdlr_bind_address }}:{{ ytdlr_port }}/healthz"
+        status_code: 200
+      register: health
+      retries: 20
+      delay: 3
+      until: health.status is defined and health.status == 200
+
+    # ── SELinux ──────────────────────────────────────────────────────────
+    # Without this nginx cannot open a socket to the container's published
+    # port, and every request returns 502 with a denial in the audit log.
+    - name: Allow nginx to proxy to local sockets
+      ansible.posix.seboolean:
+        name: httpd_can_network_connect
+        state: true
+        persistent: true
+      when: selinux_enabled
+
+    # ── nginx ────────────────────────────────────────────────────────────
+    - name: Ensure the include directory exists
+      ansible.builtin.file:
+        path: "{{ nginx_snippet_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Install the location snippet
+      ansible.builtin.template:
+        src: nginx-ytdlr.conf.j2
+        dest: "{{ nginx_snippet_dir }}/ytdlr.conf"
+        owner: root
+        group: root
+        mode: "0644"
+        # Catches a broken snippet before it can take the whole site down.
+        validate: "nginx -t -c /etc/nginx/nginx.conf"
+      notify: Reload nginx
+
+    - name: Apply the nginx change now, so it can be verified below
+      ansible.builtin.meta: flush_handlers
+
+    - name: Read the running nginx configuration
+      ansible.builtin.command: nginx -T
+      changed_when: false
+      register: nginx_live
+
+    # The snippet is inert unless the server block includes the directory,
+    # and that is a one-line change this playbook will not make on a vhost
+    # already serving several other services.
+    - name: Confirm the snippet is actually included
+      ansible.builtin.assert:
+        that: "'location ' ~ ytdlr_base_path ~ '/' in nginx_live.stdout"
+        fail_msg: >-
+          The snippet was written to {{ nginx_snippet_dir }}/ytdlr.conf but is
+          not in the running config, so {{ ytdlr_base_path }} will 404. Add
+          this line inside the {{ ytdlr_domain }} server block (the TLS one)
+          and re-run:
+              include {{ nginx_snippet_dir }}/*.conf;
+        success_msg: "{{ ytdlr_base_path }} is live in the running nginx config."
+
+    - name: Report
+      ansible.builtin.debug:
+        msg:
+          - "ytdlr is up at {{ ytdlr_public_url }}"
+          - "Admins: members of the Kanidm group '{{ ytdlr_oidc_admin_group }}'"
+          - "Media: {{ ytdlr_media }} — database: {{ ytdlr_root }}/db"

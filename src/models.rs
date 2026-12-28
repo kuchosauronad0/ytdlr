@@ -48,6 +48,7 @@ pub struct Download {
     pub created_at: String,
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
+    pub user_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
@@ -66,6 +67,7 @@ pub struct Subscription {
     pub last_polled: Option<String>,
     pub last_error: Option<String>,
     pub created_at: String,
+    pub user_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -118,6 +120,9 @@ pub struct LibraryFile {
     pub size: u64,
     pub modified: Option<String>,
     pub kind: String,
+    /// Who downloaded it, where known. None marks a file with no owning row,
+    /// which only admins are shown.
+    pub owner: Option<String>,
 }
 
 #[derive(Debug, Serialize)]

@@ -1,3 +1,4 @@
+use crate::auth::Identity;
 use crate::error::{AppError, AppResult};
 use crate::models::{Download, NewDownload};
 use crate::state::{AppState, Event};
@@ -20,50 +21,65 @@ pub struct ListQuery {
 
 pub async fn list(
     State(state): State<AppState>,
+    id: Identity,
     Query(q): Query<ListQuery>,
 ) -> AppResult<impl IntoResponse> {
     let limit = q.limit.unwrap_or(200).clamp(1, 2000);
 
-    let rows: Vec<Download> = match (q.status.as_deref(), q.subscription_id.as_deref()) {
-        (Some(s), None) => {
-            sqlx::query_as(
-                "SELECT * FROM downloads WHERE status = ?1 ORDER BY created_at DESC LIMIT ?2",
-            )
-            .bind(s)
-            .bind(limit)
-            .fetch_all(&state.pool)
-            .await?
+    // Built up rather than written out: status, subscription and owner filters
+    // combine, and spelling out every combination invites one being wrong.
+    let mut sql = String::from("SELECT * FROM downloads WHERE 1 = 1");
+    if q.status.is_some() {
+        sql.push_str(" AND status = ?");
+    }
+    if q.subscription_id.is_some() {
+        sql.push_str(" AND subscription_id = ?");
+    }
+    if id.scope().is_some() {
+        sql.push_str(" AND user_id = ?");
+    }
+    sql.push_str(" ORDER BY created_at DESC LIMIT ?");
+
+    let mut query = sqlx::query_as::<_, Download>(&sql);
+    if let Some(s) = &q.status {
+        query = query.bind(s);
+    }
+    if let Some(sid) = &q.subscription_id {
+        query = query.bind(sid);
+    }
+    if let Some(uid) = id.scope() {
+        query = query.bind(uid);
+    }
+    query = query.bind(limit);
+
+    Ok(Json(query.fetch_all(&state.pool).await?))
+}
+
+/// Fetch a row the caller is allowed to act on.
+///
+/// Returns NotFound rather than Forbidden for someone else's download, so the
+/// API does not confirm that an id exists to a user who cannot see it.
+async fn owned_row(
+    state: &AppState,
+    id: &Identity,
+    download_id: &str,
+) -> AppResult<(String, Option<String>)> {
+    let row: Option<(String, Option<String>)> = match id.scope() {
+        Some(uid) => {
+            sqlx::query_as("SELECT id, filepath FROM downloads WHERE id = ?1 AND user_id = ?2")
+                .bind(download_id)
+                .bind(uid)
+                .fetch_optional(&state.pool)
+                .await?
         }
-        (None, Some(sid)) => {
-            sqlx::query_as(
-                "SELECT * FROM downloads WHERE subscription_id = ?1 \
-             ORDER BY created_at DESC LIMIT ?2",
-            )
-            .bind(sid)
-            .bind(limit)
-            .fetch_all(&state.pool)
-            .await?
-        }
-        (Some(s), Some(sid)) => {
-            sqlx::query_as(
-                "SELECT * FROM downloads WHERE status = ?1 AND subscription_id = ?2 \
-             ORDER BY created_at DESC LIMIT ?3",
-            )
-            .bind(s)
-            .bind(sid)
-            .bind(limit)
-            .fetch_all(&state.pool)
-            .await?
-        }
-        (None, None) => {
-            sqlx::query_as("SELECT * FROM downloads ORDER BY created_at DESC LIMIT ?1")
-                .bind(limit)
-                .fetch_all(&state.pool)
+        None => {
+            sqlx::query_as("SELECT id, filepath FROM downloads WHERE id = ?1")
+                .bind(download_id)
+                .fetch_optional(&state.pool)
                 .await?
         }
     };
-
-    Ok(Json(rows))
+    row.ok_or(AppError::NotFound)
 }
 
 #[derive(Debug, Deserialize)]
@@ -74,6 +90,7 @@ pub struct ProbeQuery {
 /// Metadata preview so the UI can show what it is about to fetch.
 pub async fn probe(
     State(state): State<AppState>,
+    _id: Identity,
     Query(q): Query<ProbeQuery>,
 ) -> AppResult<impl IntoResponse> {
     let url = validate_url(&q.url)?;
@@ -95,6 +112,7 @@ pub async fn probe(
 
 pub async fn create(
     State(state): State<AppState>,
+    id: Identity,
     Json(req): Json<NewDownload>,
 ) -> AppResult<impl IntoResponse> {
     let url = validate_url(&req.url)?;
@@ -125,13 +143,13 @@ pub async fn create(
             let Some(eurl) = entry.resolved_url() else {
                 continue;
             };
-            let id = Uuid::new_v4().to_string();
+            let row_id = Uuid::new_v4().to_string();
             sqlx::query(
                 "INSERT INTO downloads (id, url, kind, status, title, thumbnail, duration, \
-                 quality, audio_format, video_id, created_at) \
-                 VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                 quality, audio_format, video_id, created_at, user_id) \
+                 VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             )
-            .bind(&id)
+            .bind(&row_id)
             .bind(&eurl)
             .bind(kind.as_str())
             .bind(entry.title.clone())
@@ -141,9 +159,10 @@ pub async fn create(
             .bind(req.audio_format.clone())
             .bind(entry.id.clone())
             .bind(&now)
+            .bind(&id.user_id)
             .execute(&state.pool)
             .await?;
-            ids.push(id);
+            ids.push(row_id);
         }
 
         state.emit(Event::Changed);
@@ -151,29 +170,32 @@ pub async fn create(
         return Ok(Json(json!({ "queued": ids.len(), "ids": ids })));
     }
 
-    let id = Uuid::new_v4().to_string();
+    let row_id = Uuid::new_v4().to_string();
     sqlx::query(
-        "INSERT INTO downloads (id, url, kind, status, quality, audio_format, created_at) \
-         VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6)",
+        "INSERT INTO downloads (id, url, kind, status, quality, audio_format, created_at, user_id) \
+         VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6, ?7)",
     )
-    .bind(&id)
+    .bind(&row_id)
     .bind(&url)
     .bind(kind.as_str())
     .bind(req.quality.clone())
     .bind(req.audio_format.clone())
     .bind(&now)
+    .bind(&id.user_id)
     .execute(&state.pool)
     .await?;
 
     state.emit(Event::Changed);
     state.notify_work();
-    Ok(Json(json!({ "queued": 1, "ids": [id] })))
+    Ok(Json(json!({ "queued": 1, "ids": [row_id] })))
 }
 
 pub async fn retry(
     State(state): State<AppState>,
+    identity: Identity,
     Path(id): Path<String>,
 ) -> AppResult<impl IntoResponse> {
+    owned_row(&state, &identity, &id).await?;
     let res = sqlx::query(
         "UPDATE downloads SET status = 'queued', progress = 0.0, error = NULL, \
          started_at = NULL, finished_at = NULL, speed = NULL, eta = NULL \
@@ -193,8 +215,11 @@ pub async fn retry(
 
 pub async fn cancel(
     State(state): State<AppState>,
+    identity: Identity,
     Path(id): Path<String>,
 ) -> AppResult<impl IntoResponse> {
+    owned_row(&state, &identity, &id).await?;
+
     // Running: fire the cancellation channel, which kills the child process.
     if let Some(tx) = state.running.lock().await.remove(&id) {
         let _ = tx.send(());
@@ -227,39 +252,51 @@ pub struct RemoveQuery {
 
 pub async fn remove(
     State(state): State<AppState>,
+    identity: Identity,
     Path(id): Path<String>,
     Query(q): Query<RemoveQuery>,
 ) -> AppResult<impl IntoResponse> {
+    let (_, filepath) = owned_row(&state, &identity, &id).await?;
+
     if let Some(tx) = state.running.lock().await.remove(&id) {
         let _ = tx.send(());
-    }
-
-    let row: Option<(Option<String>,)> =
-        sqlx::query_as("SELECT filepath FROM downloads WHERE id = ?1")
-            .bind(&id)
-            .fetch_optional(&state.pool)
-            .await?;
-    let Some((filepath,)) = row else {
-        return Err(AppError::NotFound);
-    };
-
-    if q.delete_file {
-        if let Some(rel) = filepath {
-            match crate::api::files::resolve_media_path(&state.cfg.download_dir, &rel) {
-                Ok(abs) => {
-                    if let Err(e) = tokio::fs::remove_file(&abs).await {
-                        tracing::warn!(path = %abs.display(), error = %e, "removing file failed");
-                    }
-                }
-                Err(e) => tracing::warn!(error = %e, "refusing to delete outside media root"),
-            }
-        }
     }
 
     sqlx::query("DELETE FROM downloads WHERE id = ?1")
         .bind(&id)
         .execute(&state.pool)
         .await?;
+
+    if q.delete_file {
+        if let Some(rel) = filepath {
+            // The media tree is shared, so the same file can be referenced by
+            // several people's rows. Unlink only once nothing points at it,
+            // otherwise one user tidying up would break another's library.
+            let remaining: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM downloads WHERE filepath = ?1")
+                    .bind(&rel)
+                    .fetch_one(&state.pool)
+                    .await
+                    .unwrap_or(0);
+
+            if remaining == 0 {
+                match crate::api::files::resolve_media_path(&state.cfg.download_dir, &rel) {
+                    Ok(abs) => {
+                        if let Err(e) = tokio::fs::remove_file(&abs).await {
+                            tracing::warn!(path = %abs.display(), error = %e, "removing file failed");
+                        }
+                    }
+                    Err(e) => tracing::warn!(error = %e, "refusing to delete outside media root"),
+                }
+            } else {
+                tracing::info!(
+                    path = %rel,
+                    remaining,
+                    "kept the file: other downloads still reference it"
+                );
+            }
+        }
+    }
 
     state.emit(Event::Changed);
     Ok(Json(json!({ "ok": true })))
@@ -273,6 +310,7 @@ pub struct ClearQuery {
 
 pub async fn clear(
     State(state): State<AppState>,
+    id: Identity,
     Query(q): Query<ClearQuery>,
 ) -> AppResult<impl IntoResponse> {
     let status = q.status.unwrap_or_else(|| "done,error,cancelled".into());
@@ -288,11 +326,20 @@ pub async fn clear(
 
     let mut removed = 0u64;
     for s in wanted {
-        removed += sqlx::query("DELETE FROM downloads WHERE status = ?1")
-            .bind(s)
-            .execute(&state.pool)
-            .await?
-            .rows_affected();
+        removed += match id.scope() {
+            Some(uid) => sqlx::query("DELETE FROM downloads WHERE status = ?1 AND user_id = ?2")
+                .bind(s)
+                .bind(uid)
+                .execute(&state.pool)
+                .await?
+                .rows_affected(),
+            // An admin clearing history also sweeps up unowned legacy rows.
+            None => sqlx::query("DELETE FROM downloads WHERE status = ?1")
+                .bind(s)
+                .execute(&state.pool)
+                .await?
+                .rows_affected(),
+        };
     }
 
     state.emit(Event::Changed);

@@ -1,0 +1,34 @@
+# Managed by Ansible. Included by the {{ ytdlr_domain }} server block.
+
+# Without this, a request to {{ ytdlr_base_path }} with no trailing slash
+# does not match the prefix location below.
+location = {{ ytdlr_base_path }} {
+    return 301 {{ ytdlr_base_path }}/;
+}
+
+location {{ ytdlr_base_path }}/ {
+    # The trailing slash on proxy_pass strips the prefix, so the app keeps
+    # its routes mounted at "/" and only the UI knows about the sub-path.
+    proxy_pass http://{{ ytdlr_bind_address }}:{{ ytdlr_port }}/;
+
+    proxy_http_version 1.1;
+    proxy_set_header Host               $host;
+    proxy_set_header X-Real-IP          $remote_addr;
+    proxy_set_header X-Forwarded-For    $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto  $scheme;
+    proxy_set_header X-Forwarded-Prefix {{ ytdlr_base_path }};
+    proxy_set_header Connection         "";
+
+    # Progress is streamed over server-sent events. With the default
+    # buffering nginx holds the stream and the UI shows nothing until the
+    # connection closes, so downloads look frozen.
+    proxy_buffering off;
+    proxy_cache off;
+    proxy_read_timeout 1h;
+    proxy_send_timeout 1h;
+
+    # Media is served with range requests so the player can seek; let
+    # whole files through regardless of size.
+    client_max_body_size 0;
+    proxy_max_temp_file_size 0;
+}
