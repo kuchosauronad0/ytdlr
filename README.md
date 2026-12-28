@@ -130,18 +130,87 @@ annotated list. The ones worth knowing:
 | `YTDLR_WRITE_SUBTITLES` | `false` | Write `.srt` sidecars for video. |
 | `YTDLR_COOKIES_FILE` | unset | Netscape cookie jar for gated media. |
 | `YTDLR_RATE_LIMIT` | unset | e.g. `4M`. |
-| `YTDLR_API_KEY` | unset | When set, every request needs it. |
+| `YTDLR_OIDC_ISSUER` | — | Required. Per-client issuer URL. |
+| `YTDLR_OIDC_CLIENT_ID` | — | Required. |
+| `YTDLR_OIDC_CLIENT_SECRET` | — | Required. |
+| `YTDLR_PUBLIC_URL` | — | Required. Base URL; redirect is this + `/auth/callback`. |
+| `YTDLR_OIDC_ADMIN_GROUP` | `ytdlr_admins` | Group granting admin. |
+| `YTDLR_OIDC_SCOPES` | `openid profile email groups` | Must include `openid`. |
+| `YTDLR_OIDC_CA_CERT` | unset | Extra CA for a private provider certificate. |
+| `YTDLR_SESSION_TTL_HOURS` | `336` | Browser session lifetime. |
+| `YTDLR_COOKIE_SECURE` | `true` | Turn off only for localhost over http. |
 | `YTDLR_EXTRA_ARGS` | `[]` | Raw args appended to every yt-dlp call. |
 
-### Authentication
+### Authentication and users
 
-With no `api_key` the server is wide open to anything that can reach the port,
-and it logs a warning saying so. Behind a reverse proxy on a private network
-that is often what you want; exposed to the internet it is not. Set
-`YTDLR_API_KEY` and the UI will prompt for it once per browser tab.
+ytdlr authenticates everyone against an OIDC provider. There is no anonymous
+mode and no shared password: the server **refuses to start** without a
+provider configured, rather than silently exposing itself.
 
-It is a single shared secret, not user accounts. For anything more, put it
-behind an authenticating proxy.
+Each person sees only their own downloads, subscriptions and library. Admins
+see everyone's. Admin rights come from a group in your directory, so they are
+managed there rather than in ytdlr, and they are re-read at every sign-in —
+removing someone from the group takes effect the next time they log in.
+
+The media tree stays shared, which is worth understanding: two people who
+download the same video get one file on disk and two entries, each private to
+its owner. Deleting is reference-counted, so one person clearing their history
+never removes a file another still has.
+
+#### Setting up Kanidm
+
+```bash
+# Confidential client. The URL is where people reach ytdlr.
+kanidm system oauth2 create ytdlr "ytdlr" https://ytdlr.example.com
+kanidm system oauth2 add-redirect-url ytdlr https://ytdlr.example.com/auth/callback
+
+# Who may sign in, and who administers it.
+kanidm group create ytdlr_users
+kanidm group create ytdlr_admins
+kanidm group add-members ytdlr_users alice bob
+kanidm group add-members ytdlr_admins alice
+
+# `openid` is mandatory — without it Kanidm will not act as an OIDC provider
+# for this client at all. `groups` is what carries the admin mapping.
+kanidm system oauth2 update-scope-map ytdlr ytdlr_users openid profile email groups
+kanidm system oauth2 update-scope-map ytdlr ytdlr_admins openid profile email groups
+
+# Nicer usernames: `alice` rather than alice@idm.example.com.
+kanidm system oauth2 prefer-short-username ytdlr
+
+# The value for YTDLR_OIDC_CLIENT_SECRET.
+kanidm system oauth2 show-basic-secret ytdlr
+```
+
+Then set `YTDLR_OIDC_ISSUER` to
+`https://idm.example.com/oauth2/openid/ytdlr` — Kanidm gives each client its
+own issuer, and discovery appends `/.well-known/openid-configuration`.
+
+A few Kanidm specifics that catch people out:
+
+- **PKCE is mandatory.** ytdlr uses S256 and never asks to disable it.
+- **ID tokens are ES256.** Kanidm only offers RS256 behind
+  `warning-enable-legacy-crypto`; don't enable it, ytdlr expects ES256.
+- **A private CA** is common for homelab Kanidm. Mount the certificate and
+  point `YTDLR_OIDC_CA_CERT` at it rather than disabling verification.
+- **No `groups` scope means no admins.** Everyone can still sign in; the log
+  says so explicitly at the first login.
+
+#### Upgrading an existing single-user instance
+
+Nothing is lost and nothing is handed out by accident. Rows from before the
+upgrade have no owner and are visible **only to admins**, marked as unclaimed
+in the Admin tab. Pick an account there and assign them in one step.
+
+The old `YTDLR_API_KEY` is gone. Scripts now use per-user tokens minted under
+**Account**, which act as the person who created them:
+
+```bash
+curl -H 'Authorization: Bearer ytdlr_pat_…' https://ytdlr.example.com/api/downloads
+```
+
+Only the SHA-256 of a token is stored, so the plaintext is shown once and
+cannot be recovered. Session cookies are stored the same way.
 
 ## HTTP API
 
@@ -187,6 +256,16 @@ curl -X POST localhost:8080/api/subscriptions \
 | `POST` | `/api/ytdlp/update` | Run `yt-dlp -U`. |
 | `GET`/`DELETE` | `/media/<path>` | Stream (range-capable) or delete a file. |
 | `GET` | `/healthz` | Health check. |
+| `GET` | `/auth/info` | Whether login is configured. Open. |
+| `GET` | `/auth/login` | Start the OIDC flow. Open. |
+| `GET` | `/auth/callback` | Provider redirect target. Open. |
+| `POST` | `/auth/logout` | End the session. |
+| `GET` | `/api/me` | The signed-in user. |
+| `GET`/`POST` | `/api/tokens` | List / mint personal API tokens. |
+| `DELETE` | `/api/tokens/:id` | Revoke one. |
+| `GET` | `/api/admin/users` | All users, plus unclaimed counts. Admin. |
+| `DELETE` | `/api/admin/users/:id` | Remove a user. Admin. |
+| `POST` | `/api/admin/claim-unowned` | Assign pre-upgrade items. Admin. |
 
 ## How it works
 
@@ -214,6 +293,13 @@ A few decisions worth flagging:
 - **A first poll with backfill off seeds the seen-list without downloading**, so
   subscribing to a channel with a decade of uploads does not start a decade of
   downloads.
+- **Privacy is enforced in one place.** `Identity::scope()` returns `None` for
+  an admin and `Some(user_id)` for everyone else, and every query goes through
+  it, rather than repeating an `is_admin` branch at each call site.
+- **The library listing is DB-driven for regular users.** With a shared media
+  tree the directory layout cannot imply privacy, so a user's library comes
+  from their own download rows; only admins get the disk walk, which is also
+  what surfaces files with no owning row.
 
 ## Notes and limits
 
@@ -244,6 +330,7 @@ A few decisions worth flagging:
 | `Dockerfile` | Cross-compiling two-stage build. |
 | `config.example.toml` | Every setting, annotated. |
 | `src/` | The service. `ytdlp.rs` is the subprocess wrapper, `worker.rs` the queue, `scheduler.rs` the subscription poller. |
+| `src/auth/` | Identity. `oidc.rs` is the provider client, `session.rs` and `tokens.rs` the two credential types. |
 | `static/` | UI, compiled into the binary. |
 
 ## Licence

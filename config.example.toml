@@ -34,9 +34,48 @@ output_template = "%(title).200B [%(id)s].%(ext)s"
 # Throughput cap handed to yt-dlp, e.g. "2M". Omit for unlimited.
 # rate_limit = "2M"
 
-# Shared secret. When set, requests need it as a Bearer token, an X-Api-Key
-# header, or the password in HTTP basic auth. Leave unset to run open.
-# api_key = "change-me"
+# ── Authentication (required) ───────────────────────────────────────────
+# ytdlr will not start without these. There is no anonymous mode and no
+# shared API key; scripts use per-user tokens minted in the UI.
+
+# The per-client OIDC issuer. For Kanidm this is /oauth2/openid/<client_id>.
+oidc_issuer = "https://idm.example.com/oauth2/openid/ytdlr"
+oidc_client_id = "ytdlr"
+# From: kanidm system oauth2 show-basic-secret ytdlr
+oidc_client_secret = "change-me"
+
+# How users reach this instance. The redirect URI is this plus
+# /auth/callback, and it must match what you registered with the provider.
+public_url = "https://ytdlr.example.com"
+
+# `openid` is mandatory. `groups` is needed for admin mapping.
+oidc_scopes = "openid profile email groups"
+
+# Members of this group are admins. Matched by bare name or by SPN, so it
+# works whether you mapped `groups` or `groups_name`. Refreshed at each
+# sign-in, so removing someone from the group takes effect when they next
+# log in.
+oidc_admin_group = "ytdlr_admins"
+
+# Extra CA to trust when talking to the provider. Common for a homelab
+# Kanidm behind a private CA.
+# oidc_ca_cert = "/config/kanidm-ca.pem"
+
+# Debugging only. Never leave this on.
+# oidc_accept_invalid_certs = false
+
+# Browser session lifetime.
+session_ttl_hours = 336
+
+# Secure flag on the session cookie. Required anywhere but localhost.
+cookie_secure = true
+
+# SQLite journal mode: wal, delete, truncate, persist, memory or off.
+# WAL is faster under concurrency but needs shared memory, which FUSE-backed
+# storage does not reliably provide — notably Unraid's /mnt/user shares. If a
+# WAL connection fails, ytdlr logs a warning and falls back to delete on its
+# own, so set this only to silence that warning.
+sqlite_journal_mode = "wal"
 
 # How often the subscription scheduler wakes up. Each subscription has its
 # own interval on top of this.

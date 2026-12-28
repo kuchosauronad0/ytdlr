@@ -1,0 +1,53 @@
+---
+# ── What to deploy ───────────────────────────────────────────────────────
+# The image your GitHub Actions workflow publishes. Must be built from the
+# multi-user branch: the single-user build has no authentication at all and
+# must not be exposed on a public domain.
+ytdlr_image: "ghcr.io/OWNER/ytdlr:latest"
+
+# Set these if the GHCR package is private.
+ytdlr_registry_user: ""
+ytdlr_registry_token: ""     # vault this
+
+# ── Where it lives ───────────────────────────────────────────────────────
+ytdlr_user: ytdlr
+ytdlr_root: /srv/ytdlr           # database, config
+ytdlr_media: /srv/ytdlr/media    # finished downloads
+
+# Bound to loopback only; nginx is the sole way in, so no firewall change.
+ytdlr_bind_address: "127.0.0.1"
+ytdlr_port: 8089
+
+# ── Public address ───────────────────────────────────────────────────────
+ytdlr_domain: example.com
+ytdlr_base_path: /ytdlr
+ytdlr_public_url: "https://{{ ytdlr_domain }}{{ ytdlr_base_path }}"
+
+# Where your example.com server block pulls extra location blocks from.
+# The playbook verifies the result is actually live and tells you the one
+# line to add if this directory is not included yet.
+nginx_snippet_dir: /etc/nginx/conf.d/example.com.d
+nginx_service: nginx
+
+# ── Kanidm ───────────────────────────────────────────────────────────────
+# Kanidm gives each OAuth2 client its own issuer.
+ytdlr_oidc_issuer: "https://idm.{{ ytdlr_domain }}/oauth2/openid/ytdlr"
+ytdlr_oidc_client_id: ytdlr
+ytdlr_oidc_client_secret: "CHANGE-ME"     # vault this
+ytdlr_oidc_admin_group: ytdlr_admins
+
+# ── Behaviour ────────────────────────────────────────────────────────────
+ytdlr_concurrency: 2
+ytdlr_default_quality: "1080"
+ytdlr_default_audio_format: mp3
+ytdlr_write_subtitles: false
+ytdlr_scheduler_tick_secs: 60
+ytdlr_rate_limit: ""              # e.g. "8M"; empty = unlimited
+ytdlr_log: info
+
+# SQLite journal mode. The VPS has local disk, so WAL is fine here.
+ytdlr_sqlite_journal_mode: wal
+
+# Optional: a Netscape cookies.txt on the control machine, for members-only
+# or age-gated content. Left empty, no cookie file is deployed.
+ytdlr_cookies_src: ""

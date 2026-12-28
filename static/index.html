@@ -4,10 +4,26 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ytdlr</title>
-<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="__YTDLR_BASE__/style.css">
+<script>window.YTDLR_BASE = "__YTDLR_BASE__";</script>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%23e05a47'/><path d='M16 7v12m0 0-5-5m5 5 5-5M9 24h14' stroke='%23fff' stroke-width='2.6' fill='none' stroke-linecap='round' stroke-linejoin='round'/></svg>">
 </head>
 <body>
+
+<div class="gate" id="gate" hidden>
+  <div class="gate-box">
+    <svg viewBox="0 0 32 32" class="gate-logo" aria-hidden="true">
+      <rect width="32" height="32" rx="7" fill="currentColor"/>
+      <path d="M16 7v12m0 0-5-5m5 5 5-5M9 24h14" stroke="#fff" stroke-width="2.6"
+            fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>
+    <h1>ytdlr</h1>
+    <p id="gate-msg">Sign in to continue.</p>
+    <a class="btn primary" id="gate-login" href="__YTDLR_BASE__/auth/login">Sign in</a>
+    <p class="gate-note" id="gate-note" hidden></p>
+  </div>
+</div>
+
 <header class="topbar">
   <div class="brand">
     <svg viewBox="0 0 32 32" class="logo" aria-hidden="true">
@@ -22,9 +38,18 @@
     <button class="tab" data-view="queue" role="tab">Queue <span class="pill" id="queue-count">0</span></button>
     <button class="tab" data-view="subs"  role="tab">Subscriptions</button>
     <button class="tab" data-view="lib"   role="tab">Library</button>
+    <button class="tab" data-view="acct"  role="tab">Account</button>
+    <button class="tab" data-view="admin" role="tab" hidden>Admin</button>
   </nav>
-  <div class="status" id="conn" title="Live connection status">
-    <span class="dot"></span><span class="status-text">connecting</span>
+  <div class="topbar-right">
+    <div class="status" id="conn" title="Live connection status">
+      <span class="dot"></span><span class="status-text">connecting</span>
+    </div>
+    <div class="whoami" id="whoami" hidden>
+      <span class="whoami-name" id="whoami-name"></span>
+      <span class="badge" id="whoami-admin" hidden>admin</span>
+      <button class="btn ghost small" id="btn-logout">Sign out</button>
+    </div>
   </div>
 </header>
 
@@ -226,6 +251,56 @@
   </section>
 </main>
 
+  <!-- ─────────────── Account ─────────────── -->
+  <section class="view" id="view-acct">
+    <div class="card">
+      <h2>API tokens</h2>
+      <p class="hint">
+        For scripts and automation. A token acts as you, so anything it queues
+        is yours. Send it as <code>Authorization: Bearer &lt;token&gt;</code>
+        or <code>X-Api-Key: &lt;token&gt;</code>.
+      </p>
+      <form class="row" id="token-form" autocomplete="off">
+        <input type="text" id="token-name" placeholder="What is it for? e.g. cron on tower"
+               aria-label="Token name" maxlength="60">
+        <button type="submit" class="btn primary">Create</button>
+      </form>
+      <div id="token-reveal" class="reveal" hidden>
+        <p><strong>Copy this now.</strong> It is not shown again.</p>
+        <code id="token-secret" class="secret"></code>
+        <button class="btn ghost small" id="token-copy">Copy</button>
+      </div>
+      <div id="token-list" class="list"></div>
+    </div>
+  </section>
+
+  <!-- ─────────────── Admin ─────────────── -->
+  <section class="view" id="view-admin">
+    <div class="card">
+      <h2>Users</h2>
+      <p class="hint">
+        Accounts appear here the first time someone signs in. Admin rights come
+        from group membership in your identity provider, so change them there —
+        they are refreshed at each sign-in.
+      </p>
+      <div id="admin-users" class="list"></div>
+    </div>
+
+    <div class="card" id="unowned-card" hidden>
+      <h2>Unclaimed items</h2>
+      <p class="hint">
+        Downloads and subscriptions from before this instance had accounts.
+        Only admins can see them. Hand them to an account to make them visible
+        to that person as their own.
+      </p>
+      <div id="unowned-summary" class="item-sub"></div>
+      <form class="row" id="claim-form">
+        <select id="claim-user" aria-label="Account to assign to"></select>
+        <button type="submit" class="btn primary">Assign</button>
+      </form>
+    </div>
+  </section>
+
 <div class="player-backdrop" id="player" hidden>
   <div class="player-box">
     <div class="player-head">
@@ -236,6 +311,6 @@
   </div>
 </div>
 
-<script src="/app.js"></script>
+<script src="__YTDLR_BASE__/app.js"></script>
 </body>
 </html>

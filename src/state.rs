@@ -1,3 +1,4 @@
+use crate::auth::oidc::Oidc;
 use crate::config::Config;
 use crate::ytdlp::Ytdlp;
 use serde::Serialize;
@@ -25,6 +26,12 @@ pub struct AppStateInner {
     pub cfg: Config,
     pub pool: SqlitePool,
     pub ytdlp: Arc<Ytdlp>,
+    /// None only when authentication is unconfigured, which `main` refuses to
+    /// start with; kept optional so tests can build state without a provider.
+    pub oidc: Option<Arc<Oidc>>,
+    /// The UI shell with the sub-path prefix substituted in, rendered once at
+    /// startup rather than on every page load.
+    pub index_html: String,
     /// Wakes the dispatcher when work is enqueued.
     pub wake: Notify,
     pub events: broadcast::Sender<Event>,
@@ -36,13 +43,16 @@ pub struct AppStateInner {
 pub type AppState = Arc<AppStateInner>;
 
 impl AppStateInner {
-    pub fn new(cfg: Config, pool: SqlitePool) -> AppState {
+    pub fn with_oidc(cfg: Config, pool: SqlitePool, oidc: Option<Arc<Oidc>>) -> AppState {
         let ytdlp = Arc::new(Ytdlp::new(cfg.clone()));
         let (events, _) = broadcast::channel(512);
+        let index_html = crate::INDEX_HTML.replace("__YTDLR_BASE__", &cfg.normalized_base_path());
         Arc::new(Self {
+            index_html,
             cfg,
             pool,
             ytdlp,
+            oidc,
             wake: Notify::new(),
             events,
             running: Mutex::new(HashMap::new()),

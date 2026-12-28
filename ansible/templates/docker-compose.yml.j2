@@ -1,0 +1,58 @@
+# Managed by Ansible. Local edits are overwritten on the next run.
+services:
+  ytdlr:
+    image: {{ ytdlr_image }}
+    container_name: ytdlr
+    restart: unless-stopped
+
+    # The image bakes in no uid; this is the account that owns the data
+    # directories created below.
+    user: "{{ ytdlr_uid }}:{{ ytdlr_gid }}"
+
+    # Loopback only. nginx is the only route in, so nothing is opened in
+    # firewalld and the port is unreachable from outside the host.
+    ports:
+      - "{{ ytdlr_bind_address }}:{{ ytdlr_port }}:8080"
+
+    env_file:
+      - {{ ytdlr_root }}/ytdlr.env
+
+    volumes:
+{% if selinux_enabled | default(false) %}
+      # :z relabels shared, so another container (a media server, say) can
+      # still read the download tree. :Z would make it private to ytdlr.
+      - {{ ytdlr_media }}:/data/downloads:z
+      - {{ ytdlr_root }}/db:/data/db:z
+{% if ytdlr_cookies_src | length > 0 %}
+      - {{ ytdlr_root }}/cookies.txt:/config/cookies.txt:z
+{% endif %}
+{% else %}
+      - {{ ytdlr_media }}:/data/downloads
+      - {{ ytdlr_root }}/db:/data/db
+{% if ytdlr_cookies_src | length > 0 %}
+      - {{ ytdlr_root }}/cookies.txt:/config/cookies.txt
+{% endif %}
+{% endif %}
+
+    security_opt:
+      - no-new-privileges:true
+
+    # The VPS shares 12 GB across the whole stack; yt-dlp spawns ffmpeg per
+    # download, so give it a ceiling rather than letting it compete freely.
+    deploy:
+      resources:
+        limits:
+          memory: 1536M
+
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

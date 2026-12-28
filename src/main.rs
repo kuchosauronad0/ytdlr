@@ -1,14 +1,17 @@
 mod api;
+mod auth;
 mod config;
 mod db;
 mod error;
 mod models;
+mod paths;
 mod scheduler;
 mod state;
 mod worker;
 mod ytdlp;
 
 use anyhow::{Context, Result};
+use axum::extract::State;
 use axum::{
     http::{header, HeaderValue, StatusCode},
     response::{Html, IntoResponse},
@@ -37,14 +40,22 @@ async fn main() -> Result<()> {
 
     let cfg = Config::load().context("loading configuration")?;
 
+    // Prove every directory is writable up front: a permission problem found
+    // here names the uid and the fix, instead of surfacing later as an opaque
+    // SQLite or yt-dlp failure.
     for dir in [&cfg.video_dir(), &cfg.audio_dir(), &cfg.data_dir] {
-        tokio::fs::create_dir_all(dir)
-            .await
-            .with_context(|| format!("creating {}", dir.display()))?;
+        paths::prepare_dir(dir).await?;
     }
 
-    let pool = db::connect(&cfg.db_path()).await?;
-    let state = AppStateInner::new(cfg.clone(), pool);
+    let pool = db::connect(&cfg.db_path(), &cfg.sqlite_journal_mode).await?;
+
+    // Authentication is mandatory: an instance that silently ran open to the
+    // world would be worse than one that refuses to boot.
+    let oidc_settings = cfg.oidc()?;
+    api::auth::preflight(&oidc_settings)?;
+    let oidc = std::sync::Arc::new(auth::oidc::Oidc::new(oidc_settings.clone())?);
+
+    let state = AppStateInner::with_oidc(cfg.clone(), pool, Some(oidc));
 
     let version = state.ytdlp.version().await;
     if version == "unavailable" {
@@ -63,15 +74,37 @@ async fn main() -> Result<()> {
         }
     }
 
-    if cfg.api_key.as_deref().filter(|k| !k.is_empty()).is_none() {
-        tracing::warn!("no api_key set: the UI and API are open to anyone who can reach this port");
+    tracing::info!(
+        issuer = %oidc_settings.issuer,
+        redirect = %oidc_settings.redirect_url,
+        admin_group = %oidc_settings.admin_group,
+        "authentication configured"
+    );
+
+    // Expired sessions are pruned at boot and then daily.
+    {
+        let pool = state.pool.clone();
+        tokio::spawn(async move {
+            loop {
+                match auth::session::purge_expired(&pool).await {
+                    Ok(n) if n > 0 => tracing::info!(count = n, "purged expired sessions"),
+                    Err(e) => tracing::warn!(error = %e, "purging sessions failed"),
+                    _ => {}
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(24 * 3600)).await;
+            }
+        });
     }
 
     worker::spawn(state.clone());
     scheduler::spawn(state.clone());
 
-    let app = Router::new()
+    let shell = Router::new()
         .route("/", get(index))
+        .with_state(state.clone());
+
+    let app = Router::new()
+        .merge(shell)
         .route("/app.js", get(app_js))
         .route("/style.css", get(app_css))
         .route("/icon.png", get(icon_png))
@@ -101,8 +134,8 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn index() -> Html<&'static str> {
-    Html(INDEX_HTML)
+async fn index(State(state): State<state::AppState>) -> Html<String> {
+    Html(state.index_html.clone())
 }
 
 async fn app_js() -> impl IntoResponse {

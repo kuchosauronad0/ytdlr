@@ -1,3 +1,4 @@
+use crate::auth::Identity;
 use crate::error::{AppError, AppResult};
 use crate::models::{NewSubscription, Subscription, UpdateSubscription};
 use crate::state::{AppState, Event};
@@ -11,27 +12,61 @@ use chrono::Utc;
 use serde_json::json;
 use uuid::Uuid;
 
-pub async fn list(State(state): State<AppState>) -> AppResult<impl IntoResponse> {
+pub async fn list(State(state): State<AppState>, id: Identity) -> AppResult<impl IntoResponse> {
     let rows: Vec<Subscription> =
-        sqlx::query_as("SELECT * FROM subscriptions ORDER BY name COLLATE NOCASE ASC")
+        match id.scope() {
+            Some(uid) => sqlx::query_as(
+                "SELECT * FROM subscriptions WHERE user_id = ?1 ORDER BY name COLLATE NOCASE ASC",
+            )
+            .bind(uid)
             .fetch_all(&state.pool)
-            .await?;
+            .await?,
+            None => {
+                sqlx::query_as("SELECT * FROM subscriptions ORDER BY name COLLATE NOCASE ASC")
+                    .fetch_all(&state.pool)
+                    .await?
+            }
+        };
     Ok(Json(rows))
+}
+
+/// Load a subscription the caller may act on, or NotFound.
+async fn owned(state: &AppState, id: &Identity, sub_id: &str) -> AppResult<Subscription> {
+    let row: Option<Subscription> = match id.scope() {
+        Some(uid) => {
+            sqlx::query_as("SELECT * FROM subscriptions WHERE id = ?1 AND user_id = ?2")
+                .bind(sub_id)
+                .bind(uid)
+                .fetch_optional(&state.pool)
+                .await?
+        }
+        None => {
+            sqlx::query_as("SELECT * FROM subscriptions WHERE id = ?1")
+                .bind(sub_id)
+                .fetch_optional(&state.pool)
+                .await?
+        }
+    };
+    row.ok_or(AppError::NotFound)
 }
 
 pub async fn create(
     State(state): State<AppState>,
+    identity: Identity,
     Json(req): Json<NewSubscription>,
 ) -> AppResult<impl IntoResponse> {
     let url = crate::api::downloads::validate_url(&req.url)?;
 
-    let existing: Option<(String,)> = sqlx::query_as("SELECT id FROM subscriptions WHERE url = ?1")
-        .bind(&url)
-        .fetch_optional(&state.pool)
-        .await?;
+    // Uniqueness is per user now: two people may follow the same channel.
+    let existing: Option<(String,)> =
+        sqlx::query_as("SELECT id FROM subscriptions WHERE url = ?1 AND user_id = ?2")
+            .bind(&url)
+            .bind(&identity.user_id)
+            .fetch_optional(&state.pool)
+            .await?;
     if existing.is_some() {
         return Err(AppError::BadRequest(
-            "already subscribed to that URL".into(),
+            "you are already subscribed to that URL".into(),
         ));
     }
 
@@ -63,8 +98,8 @@ pub async fn create(
 
     sqlx::query(
         "INSERT INTO subscriptions (id, url, name, kind, quality, audio_format, enabled, \
-         interval_mins, fetch_limit, backfill, folder, created_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8, ?9, ?10, ?11)",
+         interval_mins, fetch_limit, backfill, folder, created_at, user_id) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8, ?9, ?10, ?11, ?12)",
     )
     .bind(&id)
     .bind(&url)
@@ -77,6 +112,7 @@ pub async fn create(
     .bind(if req.backfill { 1 } else { 0 })
     .bind(&folder)
     .bind(Utc::now().to_rfc3339())
+    .bind(&identity.user_id)
     .execute(&state.pool)
     .await?;
 
@@ -110,14 +146,11 @@ pub async fn create(
 
 pub async fn update(
     State(state): State<AppState>,
+    identity: Identity,
     Path(id): Path<String>,
     Json(req): Json<UpdateSubscription>,
 ) -> AppResult<impl IntoResponse> {
-    let mut sub: Subscription = sqlx::query_as("SELECT * FROM subscriptions WHERE id = ?1")
-        .bind(&id)
-        .fetch_optional(&state.pool)
-        .await?
-        .ok_or(AppError::NotFound)?;
+    let mut sub = owned(&state, &identity, &id).await?;
 
     if let Some(n) = req.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         sub.name = n.to_string();
@@ -167,28 +200,24 @@ pub async fn update(
 
 pub async fn remove(
     State(state): State<AppState>,
+    identity: Identity,
     Path(id): Path<String>,
 ) -> AppResult<impl IntoResponse> {
-    let res = sqlx::query("DELETE FROM subscriptions WHERE id = ?1")
+    owned(&state, &identity, &id).await?;
+    sqlx::query("DELETE FROM subscriptions WHERE id = ?1")
         .bind(&id)
         .execute(&state.pool)
         .await?;
-    if res.rows_affected() == 0 {
-        return Err(AppError::NotFound);
-    }
     state.emit(Event::Changed);
     Ok(Json(json!({ "ok": true })))
 }
 
 pub async fn poll_now(
     State(state): State<AppState>,
+    identity: Identity,
     Path(id): Path<String>,
 ) -> AppResult<impl IntoResponse> {
-    let sub: Subscription = sqlx::query_as("SELECT * FROM subscriptions WHERE id = ?1")
-        .bind(&id)
-        .fetch_optional(&state.pool)
-        .await?
-        .ok_or(AppError::NotFound)?;
+    let sub = owned(&state, &identity, &id).await?;
 
     let added = crate::scheduler::poll_subscription(&state, &sub)
         .await

@@ -164,10 +164,54 @@ pub struct Config {
     /// Rate limit handed to yt-dlp, e.g. "2M". Empty = unlimited.
     #[serde(default, deserialize_with = "lenient::opt_string")]
     pub rate_limit: Option<String>,
-    /// When set, every request must present this as a Bearer token,
-    /// an `X-Api-Key` header, or HTTP basic auth password.
+    /// OIDC issuer URL. For Kanidm this is the per-client OpenID issuer,
+    /// e.g. `https://idm.example.com/oauth2/openid/ytdlr`. Discovery appends
+    /// `/.well-known/openid-configuration`.
     #[serde(default, deserialize_with = "lenient::opt_string")]
-    pub api_key: Option<String>,
+    pub oidc_issuer: Option<String>,
+    /// OAuth2 client id, as registered with `kanidm system oauth2 create`.
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    pub oidc_client_id: Option<String>,
+    /// Client secret from `kanidm system oauth2 show-basic-secret`.
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    pub oidc_client_secret: Option<String>,
+    /// The externally reachable base URL of this instance, used to build the
+    /// redirect URI. Must match the URL registered with the provider.
+    /// Include the sub-path when served under one, e.g.
+    /// `https://example.com/ytdlr`.
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    pub public_url: Option<String>,
+    /// URL prefix this instance is served under, when it sits behind a
+    /// reverse proxy at a sub-path rather than at a domain root. Empty means
+    /// the root. Routes are always mounted at `/`, so the proxy is expected
+    /// to strip this prefix; it exists so the UI emits correctly-prefixed
+    /// URLs and the session cookie is scoped to this app alone.
+    #[serde(deserialize_with = "lenient::string")]
+    pub base_path: String,
+    /// Scopes to request. `openid` is mandatory for OIDC; `groups` is needed
+    /// for admin mapping.
+    #[serde(deserialize_with = "lenient::string")]
+    pub oidc_scopes: String,
+    /// Members of this group become admins. Matched against the `groups`
+    /// claim by bare name or by SPN (`name@domain`).
+    #[serde(deserialize_with = "lenient::string")]
+    pub oidc_admin_group: String,
+    /// Extra CA certificate (PEM) to trust when talking to the provider.
+    /// Homelab Kanidm deployments commonly use a private CA.
+    pub oidc_ca_cert: Option<PathBuf>,
+    /// Skip TLS verification to the provider. Debugging only.
+    pub oidc_accept_invalid_certs: bool,
+    /// How long a browser session stays valid.
+    pub session_ttl_hours: i64,
+    /// Set the `Secure` flag on the session cookie. Required for any
+    /// non-localhost deployment; turn it off only to test over plain HTTP.
+    pub cookie_secure: bool,
+    /// SQLite journal mode: "wal", "delete", "truncate", "persist" or
+    /// "memory". WAL is much better under concurrency, but it needs shared
+    /// memory, which FUSE-backed paths such as Unraid's /mnt/user do not
+    /// reliably provide. A failed WAL connection falls back automatically.
+    #[serde(deserialize_with = "lenient::string")]
+    pub sqlite_journal_mode: String,
     /// Seconds between subscription scheduler ticks.
     pub scheduler_tick_secs: u64,
     /// Auto-update yt-dlp on boot (`yt-dlp -U`).
@@ -194,7 +238,18 @@ impl Default for Config {
             cookies_file: None,
             extra_args: Vec::new(),
             rate_limit: None,
-            api_key: None,
+            oidc_issuer: None,
+            oidc_client_id: None,
+            oidc_client_secret: None,
+            public_url: None,
+            base_path: String::new(),
+            oidc_scopes: "openid profile email groups".into(),
+            oidc_admin_group: "ytdlr_admins".into(),
+            oidc_ca_cert: None,
+            oidc_accept_invalid_certs: false,
+            session_ttl_hours: 24 * 14,
+            cookie_secure: true,
+            sqlite_journal_mode: "wal".into(),
             scheduler_tick_secs: 60,
             auto_update_ytdlp: false,
         }
@@ -221,9 +276,122 @@ impl Config {
         self.download_dir.join(&self.audio_subdir)
     }
 
+    /// `base_path` in canonical form: either empty, or a leading slash with
+    /// no trailing one. Accepts the sloppy spellings a person is likely to
+    /// write in a compose file (`ytdlr`, `/ytdlr/`, `/`).
+    pub fn normalized_base_path(&self) -> String {
+        normalize_base_path(&self.base_path)
+    }
+
+    /// The `Path` attribute for the session cookie. Scoping it to the
+    /// sub-path keeps the cookie off every other app on the same domain.
+    pub fn cookie_path(&self) -> String {
+        let b = self.normalized_base_path();
+        if b.is_empty() {
+            "/".to_string()
+        } else {
+            b
+        }
+    }
+
     pub fn db_path(&self) -> PathBuf {
         self.data_dir.join("ytdlr.sqlite")
     }
+
+    /// Validate the OIDC settings up front, so a misconfigured instance fails
+    /// at boot with a list of what is missing rather than at the first login.
+    pub fn oidc(&self) -> Result<OidcSettings> {
+        let mut missing = Vec::new();
+        let field =
+            |v: &Option<String>, name: &'static str, missing: &mut Vec<&'static str>| match v
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(s) => s.to_string(),
+                None => {
+                    missing.push(name);
+                    String::new()
+                }
+            };
+
+        let issuer = field(&self.oidc_issuer, "YTDLR_OIDC_ISSUER", &mut missing);
+        let client_id = field(&self.oidc_client_id, "YTDLR_OIDC_CLIENT_ID", &mut missing);
+        let client_secret = field(
+            &self.oidc_client_secret,
+            "YTDLR_OIDC_CLIENT_SECRET",
+            &mut missing,
+        );
+        let public_url = field(&self.public_url, "YTDLR_PUBLIC_URL", &mut missing);
+
+        if !missing.is_empty() {
+            anyhow::bail!(
+                "authentication is not configured; missing {}.\n\
+                 ytdlr requires an OIDC provider. With Kanidm:\n    \
+                 kanidm system oauth2 create ytdlr ytdlr <PUBLIC_URL>\n    \
+                 kanidm system oauth2 add-redirect-url ytdlr <PUBLIC_URL>/auth/callback\n    \
+                 kanidm system oauth2 update-scope-map ytdlr <group> openid profile email groups\n    \
+                 kanidm system oauth2 show-basic-secret ytdlr",
+                missing.join(", ")
+            );
+        }
+
+        if !self.oidc_scopes.split_whitespace().any(|s| s == "openid") {
+            anyhow::bail!(
+                "oidc_scopes must include `openid`; Kanidm will not act as an \
+                 OIDC provider for a client without it"
+            );
+        }
+
+        let base = public_url.trim_end_matches('/').to_string();
+        let prefix = normalize_base_path(&self.base_path);
+        if !prefix.is_empty() && !base.ends_with(&prefix) {
+            anyhow::bail!(
+                "public_url {base:?} does not end with base_path {prefix:?}. Behind a \
+                 reverse proxy at a sub-path both must agree, or the OIDC redirect will \
+                 point somewhere the proxy does not route. Expected something like \
+                 \"https://example.com{prefix}\"."
+            );
+        }
+        Ok(OidcSettings {
+            redirect_url: format!("{base}/auth/callback"),
+            public_url: base,
+            issuer,
+            client_id,
+            client_secret,
+            scopes: self
+                .oidc_scopes
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect(),
+            admin_group: self.oidc_admin_group.clone(),
+            ca_cert: self.oidc_ca_cert.clone(),
+            accept_invalid_certs: self.oidc_accept_invalid_certs,
+        })
+    }
+}
+
+pub fn normalize_base_path(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('/');
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!("/{trimmed}")
+    }
+}
+
+/// The OIDC settings, once proven complete.
+#[derive(Debug, Clone)]
+pub struct OidcSettings {
+    pub issuer: String,
+    pub client_id: String,
+    pub client_secret: String,
+    pub public_url: String,
+    pub redirect_url: String,
+    pub scopes: Vec<String>,
+    pub admin_group: String,
+    pub ca_cert: Option<PathBuf>,
+    pub accept_invalid_certs: bool,
 }
 
 #[cfg(test)]
@@ -239,12 +407,12 @@ mod tests {
     fn numeric_looking_env_values_stay_strings() {
         figment::Jail::expect_with(|jail| {
             jail.set_env("YTDLR_DEFAULT_QUALITY", "1080");
-            jail.set_env("YTDLR_API_KEY", "12345678");
+            jail.set_env("YTDLR_OIDC_CLIENT_SECRET", "12345678");
             jail.set_env("YTDLR_AUDIO_SUBDIR", "2026");
 
             let cfg = Config::load().expect("config should load");
             assert_eq!(cfg.default_quality, "1080");
-            assert_eq!(cfg.api_key.as_deref(), Some("12345678"));
+            assert_eq!(cfg.oidc_client_secret.as_deref(), Some("12345678"));
             assert_eq!(cfg.audio_subdir, "2026");
             Ok(())
         });
@@ -312,6 +480,50 @@ mod tests {
             assert_eq!(cfg.audio_subdir, "from-file");
             Ok(())
         });
+    }
+
+    #[test]
+    fn base_paths_are_normalised() {
+        let b = |v: &str| normalize_base_path(v);
+        assert_eq!(b(""), "");
+        assert_eq!(b("/"), "");
+        assert_eq!(b("ytdlr"), "/ytdlr");
+        assert_eq!(b("/ytdlr"), "/ytdlr");
+        assert_eq!(b("/ytdlr/"), "/ytdlr");
+        assert_eq!(b("  /ytdlr/  "), "/ytdlr");
+        assert_eq!(b("a/b"), "/a/b");
+    }
+
+    #[test]
+    fn cookie_path_falls_back_to_root() {
+        let root = Config::default();
+        assert_eq!(root.cookie_path(), "/");
+
+        let sub = Config {
+            base_path: "ytdlr".into(),
+            ..Config::default()
+        };
+        assert_eq!(sub.cookie_path(), "/ytdlr");
+    }
+
+    #[test]
+    fn public_url_must_agree_with_base_path() {
+        let mut cfg = Config {
+            base_path: "/ytdlr".into(),
+            oidc_issuer: Some("https://idm.example.com/oauth2/openid/ytdlr".into()),
+            oidc_client_id: Some("ytdlr".into()),
+            oidc_client_secret: Some("s".into()),
+            ..Config::default()
+        };
+
+        // Mismatched: the redirect would land outside what the proxy routes.
+        cfg.public_url = Some("https://example.com".into());
+        let err = cfg.oidc().unwrap_err().to_string();
+        assert!(err.contains("base_path"), "{err}");
+
+        cfg.public_url = Some("https://example.com/ytdlr".into());
+        let ok = cfg.oidc().expect("matching prefix should validate");
+        assert_eq!(ok.redirect_url, "https://example.com/ytdlr/auth/callback");
     }
 
     #[test]

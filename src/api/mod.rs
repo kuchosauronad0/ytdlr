@@ -1,28 +1,43 @@
+pub mod auth;
 pub mod downloads;
 pub mod files;
 pub mod subscriptions;
 
+use crate::auth::Identity;
 use crate::error::AppError;
 use crate::state::{AppState, Event};
 use axum::{
     extract::State,
-    http::{header, Request, StatusCode},
-    middleware::{self, Next},
+    middleware,
     response::{
         sse::{Event as SseEvent, KeepAlive, Sse},
-        IntoResponse, Response,
+        IntoResponse,
     },
     routing::{delete, get, patch, post},
     Json, Router,
 };
-use base64::Engine;
 use futures::stream::Stream;
 use serde_json::json;
 use std::convert::Infallible;
-use subtle::ConstantTimeEq;
 
 pub fn router(state: AppState) -> Router {
+    // Open: the UI needs to discover whether login is configured, and the
+    // login round trip itself cannot be authenticated.
+    let public = Router::new()
+        .route("/auth/info", get(auth::auth_info))
+        .route("/auth/login", get(auth::login))
+        .route("/auth/callback", get(auth::callback))
+        .route("/auth/logout", post(auth::logout))
+        .with_state(state.clone());
+
+    // Everything here requires an Identity; the extractor rejects without one.
     let api = Router::new()
+        .route("/me", get(auth::me))
+        .route("/tokens", get(auth::list_tokens).post(auth::create_token))
+        .route("/tokens/:id", delete(auth::revoke_token))
+        .route("/admin/users", get(auth::list_users))
+        .route("/admin/users/:id", delete(auth::delete_user))
+        .route("/admin/claim-unowned", post(auth::claim_unowned))
         .route("/stats", get(stats))
         .route("/probe", get(downloads::probe))
         .route("/downloads", get(downloads::list).post(downloads::create))
@@ -44,91 +59,47 @@ pub fn router(state: AppState) -> Router {
         .route("/ytdlp/update", post(update_ytdlp))
         .with_state(state.clone());
 
-    // Media streaming lives outside /api so <video> tags get a clean URL.
+    // Media sits outside /api so a <video> tag gets a clean URL; the session
+    // cookie travels with it automatically, so no credential in the query.
     let media = Router::new()
         .route("/*path", get(files::serve).delete(files::delete_file))
         .with_state(state.clone());
 
     Router::new()
+        .merge(public)
         .nest("/api", api)
         .nest("/media", media)
-        .layer(middleware::from_fn_with_state(state, auth))
+        .layer(middleware::from_fn_with_state(
+            state,
+            crate::auth::resolve_identity,
+        ))
 }
 
-/// Optional shared-secret auth. Accepts a Bearer token, an `X-Api-Key` header,
-/// or HTTP basic auth (any username) so a browser can prompt for it.
-async fn auth(
-    State(state): State<AppState>,
-    req: Request<axum::body::Body>,
-    next: Next,
-) -> Response {
-    let Some(expected) = state.cfg.api_key.as_deref().filter(|k| !k.is_empty()) else {
-        return next.run(req).await;
-    };
-
-    let headers = req.headers();
-    let presented: Option<String> = headers
-        .get("x-api-key")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string)
-        .or_else(|| {
-            let auth = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-            if let Some(tok) = auth.strip_prefix("Bearer ") {
-                return Some(tok.trim().to_string());
-            }
-            if let Some(b64) = auth.strip_prefix("Basic ") {
-                let raw = base64::engine::general_purpose::STANDARD
-                    .decode(b64.trim())
-                    .ok()?;
-                let decoded = String::from_utf8(raw).ok()?;
-                // "user:password" — the password carries the key.
-                return Some(decoded.split_once(':')?.1.to_string());
-            }
-            None
-        })
-        .or_else(|| {
-            // Allows <video src> and download links, which cannot set headers.
-            req.uri()
-                .query()
-                .and_then(|q| url_query_value(q, "api_key"))
-        });
-
-    let ok = presented
-        .as_deref()
-        .map(|p| p.as_bytes().ct_eq(expected.as_bytes()).into())
-        .unwrap_or(false);
-
-    if ok {
-        next.run(req).await
-    } else {
-        (
-            StatusCode::UNAUTHORIZED,
-            [(header::WWW_AUTHENTICATE, "Basic realm=\"ytdlr\"")],
-            Json(json!({ "error": "unauthorized" })),
-        )
-            .into_response()
-    }
-}
-
-fn url_query_value(query: &str, key: &str) -> Option<String> {
-    for pair in query.split('&') {
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        if k == key {
-            return urlencoding::decode(v).ok().map(|c| c.into_owned());
-        }
-    }
-    None
-}
-
-async fn stats(State(state): State<AppState>) -> Result<impl IntoResponse, AppError> {
+async fn stats(State(state): State<AppState>, id: Identity) -> Result<impl IntoResponse, AppError> {
+    // Counts follow the same visibility rule as the lists they summarise, so
+    // the badge in the UI matches what the queue actually shows.
+    let scope = id.scope().map(str::to_owned);
     let count = |status: &'static str| {
         let pool = state.pool.clone();
+        let scope = scope.clone();
         async move {
-            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM downloads WHERE status = ?1")
+            match scope {
+                Some(uid) => sqlx::query_scalar::<_, i64>(
+                    "SELECT COUNT(*) FROM downloads WHERE status = ?1 AND user_id = ?2",
+                )
                 .bind(status)
+                .bind(uid)
                 .fetch_one(&pool)
                 .await
-                .unwrap_or(0)
+                .unwrap_or(0),
+                None => {
+                    sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM downloads WHERE status = ?1")
+                        .bind(status)
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap_or(0)
+                }
+            }
         }
     };
 
@@ -138,10 +109,21 @@ async fn stats(State(state): State<AppState>) -> Result<impl IntoResponse, AppEr
         count("done"),
         count("error")
     );
-    let subscriptions = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM subscriptions")
-        .fetch_one(&state.pool)
-        .await
-        .unwrap_or(0);
+    // Must follow the same visibility rule as the subscription list, or the
+    // count in the UI contradicts what the list shows.
+    let subscriptions = match id.scope() {
+        Some(uid) => {
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM subscriptions WHERE user_id = ?1")
+                .bind(uid)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap_or(0)
+        }
+        None => sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM subscriptions")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap_or(0),
+    };
 
     Ok(Json(crate::models::Stats {
         queued,
@@ -153,7 +135,10 @@ async fn stats(State(state): State<AppState>) -> Result<impl IntoResponse, AppEr
     }))
 }
 
-async fn update_ytdlp(State(state): State<AppState>) -> Result<impl IntoResponse, AppError> {
+async fn update_ytdlp(
+    State(state): State<AppState>,
+    crate::auth::Admin(_): crate::auth::Admin,
+) -> Result<impl IntoResponse, AppError> {
     // Surface the reason: a generic 500 would hide the actionable message
     // about the binary being read-only inside a container image.
     let out = state
@@ -167,6 +152,7 @@ async fn update_ytdlp(State(state): State<AppState>) -> Result<impl IntoResponse
 /// Server-sent events: progress ticks and coarse "something changed" nudges.
 async fn events(
     State(state): State<AppState>,
+    _id: Identity,
 ) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
     let mut rx = state.events.subscribe();
     let stream = async_stream::stream! {
